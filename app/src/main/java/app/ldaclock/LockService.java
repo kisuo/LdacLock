@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothLeAudio;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
@@ -22,22 +23,27 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Runs after a registered device connects (or while keepWatching is enabled) and pins the
- * device's configured codec parameters. When keepWatching is enabled, the ongoing notification
- * opens the app on tap and exposes quick-switch buttons (AAC, LDAC ABR, LDAC 990K).
+ * device's configured A2DP codec parameters. When a device connects over LE Audio (LC3),
+ * A2DP codec changes and LDAC Discovery Fix are skipped so they do not conflict with LC3.
  */
 public class LockService extends Service {
     static final String ACTION_CONNECTED = "app.ldaclock.CONNECTED";
     static final String ACTION_DISCONNECTED = "app.ldaclock.DISCONNECTED";
+    static final String ACTION_LE_AUDIO_CONNECTED = "app.ldaclock.LE_AUDIO_CONNECTED";
+    static final String ACTION_LE_AUDIO_DISCONNECTED = "app.ldaclock.LE_AUDIO_DISCONNECTED";
     /** The user asked to apply now to a device that is already connected. */
     static final String ACTION_APPLY = "app.ldaclock.APPLY";
     /** Syncs persistent watch state / notification when keepWatching is toggled in UI. */
@@ -78,8 +84,10 @@ public class LockService extends Service {
     }
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    /** Watched address → earliest time (elapsedRealtime) a change may be attempted. */
+    /** Watched A2DP address → earliest time (elapsedRealtime) a change may be attempted. */
     private final Map<String, Long> applies = new HashMap<>();
+    /** Watched addresses currently connected over LE Audio (LC3). */
+    private final Set<String> leAudioWatched = new HashSet<>();
     private final Map<String, String> lastLogged = new HashMap<>();
     private final Map<String, DiscoveryState> discoveries = new HashMap<>();
     private final Runnable stopRunnable = this::stopSelf;
@@ -89,36 +97,67 @@ public class LockService extends Service {
     private AudioManager audioManager;
     private BluetoothAdapter adapter;
     private BluetoothA2dp a2dp;
+    private BluetoothLeAudio leAudio;
     private boolean receiverRegistered;
     private String pendingQuickAction;
 
     private final BluetoothProfile.ServiceListener proxyListener = new BluetoothProfile.ServiceListener() {
         @Override
         public void onServiceConnected(int profile, BluetoothProfile proxy) {
-            a2dp = (BluetoothA2dp) proxy;
-            if (pendingQuickAction != null) {
-                String action = pendingQuickAction;
-                pendingQuickAction = null;
-                handleQuickAction(action);
-            } else {
-                for (String address : new ArrayList<>(applies.keySet())) {
-                    attempt(address);
+            if (profile == BluetoothProfile.A2DP) {
+                a2dp = (BluetoothA2dp) proxy;
+                if (pendingQuickAction != null) {
+                    String action = pendingQuickAction;
+                    pendingQuickAction = null;
+                    handleQuickAction(action);
+                } else {
+                    for (String address : new ArrayList<>(applies.keySet())) {
+                        attempt(address);
+                    }
                 }
+            } else if (profile == BluetoothProfile.LE_AUDIO) {
+                leAudio = (BluetoothLeAudio) proxy;
+                syncLeAudioStates();
             }
             updateNotification();
         }
 
         @Override
         public void onServiceDisconnected(int profile) {
-            a2dp = null;
+            if (profile == BluetoothProfile.A2DP) {
+                a2dp = null;
+            } else if (profile == BluetoothProfile.LE_AUDIO) {
+                leAudio = null;
+            }
         }
     };
 
     private final BroadcastReceiver a2dpReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
             BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
-            if (BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED.equals(intent.getAction())
+
+            if (BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED.equals(action)) {
+                if (device != null) {
+                    int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1);
+                    String address = device.getAddress();
+                    if (state == BluetoothProfile.STATE_CONNECTED) {
+                        cancelDiscovery(address);
+                        if (Devices.isRegistered(LockService.this, address)) {
+                            leAudioWatched.add(address);
+                            logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                        }
+                    } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                        leAudioWatched.remove(address);
+                    }
+                    notifyUiUpdated();
+                    updateNotification();
+                }
+                return;
+            }
+
+            if (BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED.equals(action)
                     && intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothA2dp.STATE_PLAYING) {
                 if (device != null && applies.containsKey(device.getAddress())) {
                     Codec.playbackStarted(device.getAddress());
@@ -151,6 +190,7 @@ public class LockService extends Service {
 
         IntentFilter filter = new IntentFilter(ACTION_CODEC_CONFIG_CHANGED);
         filter.addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED);
+        filter.addAction(BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED);
         registerReceiver(a2dpReceiver, filter, Context.RECEIVER_EXPORTED);
         receiverRegistered = true;
 
@@ -160,7 +200,65 @@ public class LockService extends Service {
             } catch (SecurityException e) {
                 prefs.log("블루투스 권한이 없어 중단");
             }
+            try {
+                adapter.getProfileProxy(this, proxyListener, BluetoothProfile.LE_AUDIO);
+            } catch (RuntimeException e) {
+                // Device or OS build without LE Audio support.
+            }
         }
+    }
+
+    private void syncLeAudioStates() {
+        if (leAudio == null || adapter == null) {
+            return;
+        }
+        for (String address : new ArrayList<>(applies.keySet())) {
+            try {
+                BluetoothDevice device = adapter.getRemoteDevice(address);
+                if (isLeAudioConnected(device)) {
+                    cancelDiscovery(address);
+                    leAudioWatched.add(address);
+                    logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                }
+            } catch (RuntimeException ignored) {
+                // Ignore invalid address or permission failure.
+            }
+        }
+    }
+
+    private boolean isLeAudioConnected(BluetoothDevice device) {
+        if (device == null) {
+            return false;
+        }
+        if (leAudio != null) {
+            try {
+                if (leAudio.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) {
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to tracked set.
+            }
+        }
+        return leAudioWatched.contains(device.getAddress());
+    }
+
+    private boolean hasAnyA2dpActive() {
+        if (adapter == null) {
+            return !applies.isEmpty() && leAudioWatched.isEmpty();
+        }
+        for (String address : new ArrayList<>(applies.keySet())) {
+            if (!leAudioWatched.contains(address)) {
+                try {
+                    BluetoothDevice device = adapter.getRemoteDevice(address);
+                    if (!isLeAudioConnected(device)) {
+                        return true;
+                    }
+                } catch (RuntimeException e) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @Override
@@ -185,14 +283,50 @@ public class LockService extends Service {
             }
             scheduleRetries(address);
             updateWatchTimer();
+        } else if (ACTION_LE_AUDIO_CONNECTED.equals(action) && address != null) {
+            cancelDiscovery(address);
+            leAudioWatched.add(address);
+            lastLogged.remove(address);
+            if (adapter != null) {
+                try {
+                    BluetoothDevice device = adapter.getRemoteDevice(address);
+                    logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                } catch (RuntimeException ignored) {
+                    prefs.log("LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                }
+            }
+            notifyUiUpdated();
+            if (prefs.keepWatching()) {
+                handler.removeCallbacks(stopRunnable);
+            } else if (applies.isEmpty()) {
+                // Not watching persistently and no A2DP work needed: stop cleanly.
+                stopSelf();
+                return START_NOT_STICKY;
+            }
         } else if (ACTION_DISCONNECTED.equals(action) && address != null) {
             cancelDiscovery(address);
             applies.remove(address);
             lastLogged.remove(address);
+        } else if (ACTION_LE_AUDIO_DISCONNECTED.equals(action) && address != null) {
+            leAudioWatched.remove(address);
+            lastLogged.remove(address);
+            notifyUiUpdated();
         } else if (ACTION_SYNC_WATCH.equals(action)) {
             if (prefs.keepWatching()) {
-                if (address != null && !applies.containsKey(address)) {
-                    applies.put(address, SystemClock.elapsedRealtime());
+                if (address != null) {
+                    boolean isLe = false;
+                    if (adapter != null) {
+                        try {
+                            isLe = isLeAudioConnected(adapter.getRemoteDevice(address));
+                        } catch (RuntimeException ignored) {
+                            // Ignore.
+                        }
+                    }
+                    if (isLe) {
+                        leAudioWatched.add(address);
+                    } else if (!applies.containsKey(address)) {
+                        applies.put(address, SystemClock.elapsedRealtime());
+                    }
                 }
                 handler.removeCallbacks(stopRunnable);
                 updateNotification();
@@ -212,7 +346,7 @@ public class LockService extends Service {
         }
 
         updateNotification();
-        if (applies.isEmpty()) {
+        if (applies.isEmpty() && (!prefs.keepWatching() || leAudioWatched.isEmpty())) {
             stopSelf();
         }
         return START_NOT_STICKY;
@@ -253,16 +387,32 @@ public class LockService extends Service {
         discoveries.clear();
     }
 
+    private void logOnce(String address, BluetoothDevice device, String message) {
+        if (!message.equals(lastLogged.get(address))) {
+            lastLogged.put(address, message);
+            prefs.log(Devices.name(device) + ": " + message);
+            notifyUiUpdated();
+        }
+    }
+
     private void handleQuickAction(String action) {
         List<BluetoothDevice> targets = resolveQuickTargets();
         if (targets.isEmpty()) {
-            prefs.log("빠른 전환: 연결된 등록 기기가 없음");
+            if (!leAudioWatched.isEmpty()) {
+                prefs.log("빠른 전환: LE Audio (LC3) 연결 중에는 블루투스 설정에서 LE 오디오를 꺼 주세요");
+            } else {
+                prefs.log("빠른 전환: 연결된 등록 기기가 없음");
+            }
             notifyUiUpdated();
             return;
         }
 
         for (BluetoothDevice device : targets) {
             String address = device.getAddress();
+            if (isLeAudioConnected(device)) {
+                prefs.log(Devices.name(device) + ": LE Audio (LC3) 연결 중이라 A2DP 전환 건너뜀");
+                continue;
+            }
             Prefs.Target oldTarget = prefs.targetFor(address);
             int wantedCodec = ACTION_QUICK_AAC.equals(action)
                     ? BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC
@@ -378,12 +528,21 @@ public class LockService extends Service {
         }
 
         if (prefs != null && prefs.keepWatching()) {
-            builder.addAction(new Notification.Action.Builder(
-                    (Icon) null, "AAC", quickPendingIntent(ACTION_QUICK_AAC, 1)).build());
-            builder.addAction(new Notification.Action.Builder(
-                    (Icon) null, "LDAC ABR", quickPendingIntent(ACTION_QUICK_LDAC_ABR, 2)).build());
-            builder.addAction(new Notification.Action.Builder(
-                    (Icon) null, "LDAC 990K", quickPendingIntent(ACTION_QUICK_LDAC_990, 3)).build());
+            if (!hasAnyA2dpActive() && !leAudioWatched.isEmpty()) {
+                Intent btSettings = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                PendingIntent btIntent = PendingIntent.getActivity(
+                        this, 4, btSettings, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                builder.addAction(new Notification.Action.Builder(
+                        (Icon) null, "블루투스 설정", btIntent).build());
+            } else {
+                builder.addAction(new Notification.Action.Builder(
+                        (Icon) null, "AAC", quickPendingIntent(ACTION_QUICK_AAC, 1)).build());
+                builder.addAction(new Notification.Action.Builder(
+                        (Icon) null, "LDAC ABR", quickPendingIntent(ACTION_QUICK_LDAC_ABR, 2)).build());
+                builder.addAction(new Notification.Action.Builder(
+                        (Icon) null, "LDAC 990K", quickPendingIntent(ACTION_QUICK_LDAC_990, 3)).build());
+            }
         }
 
         return builder.build();
@@ -403,6 +562,9 @@ public class LockService extends Service {
             for (String address : new ArrayList<>(applies.keySet())) {
                 try {
                     BluetoothDevice device = adapter.getRemoteDevice(address);
+                    if (isLeAudioConnected(device)) {
+                        return Devices.name(device) + " · LE Audio (LC3)";
+                    }
                     if (a2dp.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) {
                         String current = Codec.describeCurrent(a2dp, device);
                         return Devices.name(device) + " · "
@@ -411,6 +573,14 @@ public class LockService extends Service {
                 } catch (RuntimeException e) {
                     // Fall through to next device.
                 }
+            }
+        }
+        for (String address : new ArrayList<>(leAudioWatched)) {
+            try {
+                BluetoothDevice device = adapter.getRemoteDevice(address);
+                return Devices.name(device) + " · LE Audio (LC3)";
+            } catch (RuntimeException e) {
+                return "LE Audio (LC3)";
             }
         }
         for (String address : new ArrayList<>(applies.keySet())) {
@@ -437,6 +607,12 @@ public class LockService extends Service {
         BluetoothDevice device;
         try {
             device = adapter.getRemoteDevice(address);
+            if (isLeAudioConnected(device)) {
+                cancelDiscovery(address);
+                logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                updateNotification();
+                return;
+            }
             if (a2dp.getConnectionState(device) != BluetoothProfile.STATE_CONNECTED) {
                 return;
             }
@@ -468,12 +644,7 @@ public class LockService extends Service {
                 return;
             }
         }
-        String message = result.message();
-        if (!message.equals(lastLogged.get(address))) {
-            lastLogged.put(address, message);
-            prefs.log(Devices.name(device) + ": " + message);
-            notifyUiUpdated();
-        }
+        logOnce(address, device, result.message());
         updateNotification();
     }
 
@@ -515,6 +686,13 @@ public class LockService extends Service {
         BluetoothDevice device;
         try {
             device = adapter.getRemoteDevice(address);
+            if (isLeAudioConnected(device)) {
+                ds.active = false;
+                discoveries.remove(address);
+                logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                updateNotification();
+                return;
+            }
             if (a2dp.getConnectionState(device) != BluetoothProfile.STATE_CONNECTED) {
                 ds.active = false;
                 return;
@@ -573,8 +751,13 @@ public class LockService extends Service {
         if (receiverRegistered) {
             unregisterReceiver(a2dpReceiver);
         }
-        if (adapter != null && a2dp != null) {
-            adapter.closeProfileProxy(BluetoothProfile.A2DP, a2dp);
+        if (adapter != null) {
+            if (a2dp != null) {
+                adapter.closeProfileProxy(BluetoothProfile.A2DP, a2dp);
+            }
+            if (leAudio != null) {
+                adapter.closeProfileProxy(BluetoothProfile.LE_AUDIO, leAudio);
+            }
         }
         super.onDestroy();
     }

@@ -93,6 +93,29 @@
                     android:paddingBottom="8dp"
                     android:textSize="13sp" />
 
+                <LinearLayout
+                    android:id="@+id/le_audio_banner"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:alpha="0.85"
+                        android:text="현재 LE Audio (LC3)로 연결되어 있어요. LC3 연결 중에는 A2DP 설정을 적용하지 않으며, LDAC 전환은 시스템 블루투스 설정에서 LE 오디오를 꺼 주세요."
+                        android:textSize="13sp" />
+
+                    <Button
+                        android:id="@+id/open_bt_settings_banner"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="블루투스 설정 열기" />
+                </LinearLayout>
+
                 <LinearLayout style="@style/SettingRow">
 
                     <TextView
@@ -190,9 +213,25 @@
                 android:minHeight="48dp"
                 android:text="연결돼 있는 동안 계속 감시 (상단바 알림 + 빠른 전환)" />
 
-            <TextView
-                style="@style/SectionTitle"
-                android:text="기기" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    style="@style/SectionTitle"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="기기" />
+
+                <Button
+                    android:id="@+id/open_bt_settings"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="블루투스 설정" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/hint"
