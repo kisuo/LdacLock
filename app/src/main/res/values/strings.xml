@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LDAC 설정 고정</string>
-    <string name="channel_name">LDAC 설정 고정</string>
-    <string name="notification_title">LDAC 설정을 고정하는 중</string>
+    <string name="channel_name">코덱 설정 고정</string>
+    <string name="notification_title">코덱 설정 고정</string>
     <color name="icon_background">#1F2A44</color>
 </resources>

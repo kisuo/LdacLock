@@ -2,6 +2,7 @@ package app.ldaclock;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothClass;
@@ -18,6 +19,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.IntentSender;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -49,6 +51,13 @@ public class MainActivity extends Activity {
     /** Boolean launch extra: apply to connected devices as soon as the app opens. */
     private static final String EXTRA_APPLY = "apply";
 
+    private static final String[] CODEC_LABELS = {"LDAC", "AAC", "aptX", "SBC"};
+    private static final int[] CODEC_VALUES = {
+            BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC,
+            BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC,
+            BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX,
+            BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC};
+
     private static final String[] RATE_LABELS = {"44.1kHz", "48kHz", "88.2kHz", "96kHz"};
     private static final int[] RATE_VALUES = {
             BluetoothCodecConfig.SAMPLE_RATE_44100, BluetoothCodecConfig.SAMPLE_RATE_48000,
@@ -72,6 +81,23 @@ public class MainActivity extends Activity {
     /** Set when launched with the "apply" extra, e.g. from an automation app or adb. */
     private boolean applyWhenReady;
 
+    /** Currently selected connected registered device shown in the top editor. */
+    private String selectedActiveAddress;
+    private final List<BluetoothDevice> activeConnectedDevices = new ArrayList<>();
+    private boolean bindingActiveControls;
+
+    private TextView activeDeviceEmpty;
+    private View activeControls;
+    private View activeDevicePickerRow;
+    private Spinner activeDevicePicker;
+    private TextView activeDeviceName;
+    private TextView activeDeviceStatus;
+    private Spinner codecSpinner;
+    private View ldacOptions;
+    private Spinner rateSpinner;
+    private Spinner bitsSpinner;
+    private Spinner qualitySpinner;
+    private CheckBox discoveryFixBox;
     private LinearLayout deviceList;
     private TextView hint;
     private TextView logView;
@@ -101,6 +127,13 @@ public class MainActivity extends Activity {
         }
     };
 
+    private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            refreshSoon(150);
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -111,9 +144,24 @@ public class MainActivity extends Activity {
         adapter = manager == null ? null : manager.getAdapter();
         cdm = getSystemService(CompanionDeviceManager.class);
 
+        activeDeviceEmpty = findViewById(R.id.active_device_empty);
+        activeControls = findViewById(R.id.active_controls);
+        activeDevicePickerRow = findViewById(R.id.active_device_picker_row);
+        activeDevicePicker = findViewById(R.id.active_device_picker);
+        activeDeviceName = findViewById(R.id.active_device_name);
+        activeDeviceStatus = findViewById(R.id.active_device_status);
+        codecSpinner = findViewById(R.id.codec);
+        ldacOptions = findViewById(R.id.ldac_options);
+        rateSpinner = findViewById(R.id.rate);
+        bitsSpinner = findViewById(R.id.bits);
+        qualitySpinner = findViewById(R.id.quality);
+        discoveryFixBox = findViewById(R.id.discovery_fix);
         deviceList = findViewById(R.id.devices);
         hint = findViewById(R.id.hint);
         logView = findViewById(R.id.log);
+
+        TextView versionView = findViewById(R.id.version);
+        versionView.setText(versionLabel());
 
         Switch enabled = findViewById(R.id.enabled);
         enabled.setChecked(prefs.enabled());
@@ -121,13 +169,62 @@ public class MainActivity extends Activity {
 
         CheckBox keep = findViewById(R.id.keep);
         keep.setChecked(prefs.keepWatching());
-        keep.setOnCheckedChangeListener((view, on) -> prefs.setKeepWatching(on));
+        keep.setOnCheckedChangeListener((view, on) -> {
+            prefs.setKeepWatching(on);
+            syncKeepWatching(on);
+        });
 
-        bindSpinner(R.id.rate, RATE_LABELS, RATE_VALUES, prefs.sampleRate(), prefs::setSampleRate);
-        bindSpinner(R.id.bits, BITS_LABELS, BITS_VALUES, prefs.bits(), prefs::setBits);
-        bindSpinner(R.id.quality, QUALITY_LABELS, QUALITY_VALUES, prefs.quality(), prefs::setQuality);
+        setupSpinnerAdapter(codecSpinner, CODEC_LABELS);
+        setupSpinnerAdapter(rateSpinner, RATE_LABELS);
+        setupSpinnerAdapter(bitsSpinner, BITS_LABELS);
+        setupSpinnerAdapter(qualitySpinner, QUALITY_LABELS);
 
-        findViewById(R.id.apply).setOnClickListener(view -> applyNow());
+        codecSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(true)));
+        rateSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(false)));
+        bitsSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(false)));
+        qualitySpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(false)));
+        discoveryFixBox.setOnCheckedChangeListener((view, checked) -> {
+            if (!bindingActiveControls) {
+                saveActiveDeviceFromTop(false);
+            }
+        });
+
+        activeDevicePicker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (bindingActiveControls || position < 0 || position >= activeConnectedDevices.size()) {
+                    return;
+                }
+                String chosenAddr = activeConnectedDevices.get(position).getAddress();
+                if (!chosenAddr.equals(selectedActiveAddress)) {
+                    selectedActiveAddress = chosenAddr;
+                    bindActiveDeviceControls(activeConnectedDevices.get(position));
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        findViewById(R.id.apply).setOnClickListener(view -> {
+            if (selectedActiveAddress != null) {
+                applyDevice(selectedActiveAddress);
+            } else {
+                applyNow();
+            }
+        });
+        findViewById(R.id.reset_default).setOnClickListener(view -> {
+            if (selectedActiveAddress == null) {
+                return;
+            }
+            prefs.clearDeviceTarget(selectedActiveAddress);
+            BluetoothDevice dev = findActiveDevice(selectedActiveAddress);
+            String name = dev != null ? Devices.name(dev) : selectedActiveAddress;
+            prefs.log(name + ": 기본값(LDAC · 96kHz · 32bit · 990kbps)으로 복원");
+            refresh();
+            applyDevice(selectedActiveAddress);
+        });
         findViewById(R.id.clear_log).setOnClickListener(view -> {
             prefs.clearLog();
             refresh();
@@ -135,6 +232,74 @@ public class MainActivity extends Activity {
 
         requestMissingPermissions();
         applyWhenReady = getIntent().getBooleanExtra(EXTRA_APPLY, false);
+    }
+
+    private AdapterView.OnItemSelectedListener onActiveControlSelected(Runnable action) {
+        return new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long rowId) {
+                if (!bindingActiveControls) {
+                    action.run();
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        };
+    }
+
+    private void setupSpinnerAdapter(Spinner spinner, String[] labels) {
+        ArrayAdapter<String> items = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
+        items.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(items);
+    }
+
+    private static int indexOf(int[] values, int target) {
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] == target) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    private void saveActiveDeviceFromTop(boolean updateVisibility) {
+        if (selectedActiveAddress == null) {
+            return;
+        }
+        int codec = CODEC_VALUES[codecSpinner.getSelectedItemPosition()];
+        int rate = RATE_VALUES[rateSpinner.getSelectedItemPosition()];
+        int bits = BITS_VALUES[bitsSpinner.getSelectedItemPosition()];
+        int quality = QUALITY_VALUES[qualitySpinner.getSelectedItemPosition()];
+        boolean discoveryFix = discoveryFixBox.isChecked();
+
+        if (updateVisibility) {
+            updateLdacVisibility(ldacOptions, codec);
+        }
+
+        Prefs.Target existing = prefs.targetFor(selectedActiveAddress);
+        boolean changed = existing.codecType != codec
+                || existing.sampleRate != rate
+                || existing.bits != bits
+                || existing.quality != quality
+                || existing.ldacDiscoveryFix != discoveryFix;
+        if (!changed) {
+            return;
+        }
+
+        Prefs.Target updated = new Prefs.Target(codec, rate, bits, quality, discoveryFix);
+        prefs.setDeviceTarget(selectedActiveAddress, updated);
+        refreshDeviceListOnly();
+    }
+
+    private BluetoothDevice findActiveDevice(String address) {
+        for (BluetoothDevice d : activeConnectedDevices) {
+            if (d.getAddress().equals(address)) {
+                return d;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -149,16 +314,14 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void bindSpinner(int id, String[] labels, int[] values, int current, IntConsumer onChange) {
-        Spinner spinner = findViewById(id);
-        ArrayAdapter<String> items = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
-        items.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinner.setAdapter(items);
-        for (int i = 0; i < values.length; i++) {
-            if (values[i] == current) {
-                spinner.setSelection(i, false);
-            }
-        }
+    private static void updateLdacVisibility(View container, int codecType) {
+        container.setVisibility(codecType == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC
+                ? View.VISIBLE : View.GONE);
+    }
+
+    private void bindSpinner(Spinner spinner, String[] labels, int[] values, int current, IntConsumer onChange) {
+        setupSpinnerAdapter(spinner, labels);
+        spinner.setSelection(indexOf(values, current), false);
         spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long rowId) {
@@ -204,6 +367,8 @@ public class MainActivity extends Activity {
         filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
         filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+        registerReceiver(stateReceiver, new IntentFilter(LockService.ACTION_STATE_UPDATED),
+                Context.RECEIVER_NOT_EXPORTED);
         receiverRegistered = true;
         openProxy();
         refresh();
@@ -214,6 +379,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(refreshRunnable);
         if (receiverRegistered) {
             unregisterReceiver(receiver);
+            unregisterReceiver(stateReceiver);
             receiverRegistered = false;
         }
         if (adapter != null && a2dp != null) {
@@ -235,18 +401,23 @@ public class MainActivity extends Activity {
     }
 
     private void refresh() {
-        deviceList.removeAllViews();
         logView.setText(prefs.logText().isEmpty() ? "아직 기록이 없어요." : prefs.logText());
 
         if (adapter == null) {
+            deviceList.removeAllViews();
+            showNoActiveDevice("이 기기는 블루투스를 지원하지 않아요.");
             hint.setText("이 기기는 블루투스를 지원하지 않아요.");
             return;
         }
         if (!granted(Manifest.permission.BLUETOOTH_CONNECT)) {
+            deviceList.removeAllViews();
+            showNoActiveDevice("'근처 기기' 권한을 허용해야 현재 연결 기기를 확인할 수 있어요.");
             hint.setText("'근처 기기' 권한을 허용해야 기기 목록을 볼 수 있어요.");
             return;
         }
         if (!adapter.isEnabled()) {
+            deviceList.removeAllViews();
+            showNoActiveDevice("블루투스가 꺼져 있어요.");
             hint.setText("블루투스가 꺼져 있어요.");
             return;
         }
@@ -254,6 +425,116 @@ public class MainActivity extends Activity {
         Map<String, Integer> registered = Devices.registered(this);
         List<BluetoothDevice> connected = a2dp == null
                 ? Collections.<BluetoothDevice>emptyList() : a2dp.getConnectedDevices();
+
+        updateActiveDeviceSection(connected, registered);
+        renderDeviceList(connected, registered);
+    }
+
+    private void refreshDeviceListOnly() {
+        if (adapter == null || !granted(Manifest.permission.BLUETOOTH_CONNECT) || !adapter.isEnabled()) {
+            return;
+        }
+        Map<String, Integer> registered = Devices.registered(this);
+        List<BluetoothDevice> connected = a2dp == null
+                ? Collections.<BluetoothDevice>emptyList() : a2dp.getConnectedDevices();
+        renderDeviceList(connected, registered);
+    }
+
+    private void showNoActiveDevice(String message) {
+        activeConnectedDevices.clear();
+        selectedActiveAddress = null;
+        activeControls.setVisibility(View.GONE);
+        activeDeviceEmpty.setVisibility(View.VISIBLE);
+        activeDeviceEmpty.setText(message);
+    }
+
+    private void updateActiveDeviceSection(List<BluetoothDevice> connected, Map<String, Integer> registered) {
+        activeConnectedDevices.clear();
+        for (BluetoothDevice device : connected) {
+            if (registered.containsKey(key(device))) {
+                activeConnectedDevices.add(device);
+            }
+        }
+
+        if (activeConnectedDevices.isEmpty()) {
+            String msg = connected.isEmpty()
+                    ? "연결된 등록 기기가 없어요.\n기기를 연결하거나 아래 목록의 '설정' 버튼으로 미리 설정할 수 있어요.\n(기본값: LDAC · 96kHz · 32bit · 990kbps)"
+                    : "현재 연결된 기기가 아직 등록되지 않았어요.\n아래 기기 목록에서 '등록'을 누르면 여기에서 바로 설정할 수 있어요.\n(기본값: LDAC · 96kHz · 32bit · 990kbps)";
+            showNoActiveDevice(msg);
+            return;
+        }
+
+        activeDeviceEmpty.setVisibility(View.GONE);
+        activeControls.setVisibility(View.VISIBLE);
+
+        BluetoothDevice selected = findActiveDevice(selectedActiveAddress);
+        if (selected == null) {
+            selected = activeConnectedDevices.get(0);
+            selectedActiveAddress = selected.getAddress();
+        }
+
+        bindingActiveControls = true;
+        try {
+            if (activeConnectedDevices.size() > 1) {
+                activeDevicePickerRow.setVisibility(View.VISIBLE);
+                String[] names = new String[activeConnectedDevices.size()];
+                int selectedIdx = 0;
+                for (int i = 0; i < activeConnectedDevices.size(); i++) {
+                    BluetoothDevice d = activeConnectedDevices.get(i);
+                    names[i] = Devices.name(d);
+                    if (d.getAddress().equals(selectedActiveAddress)) {
+                        selectedIdx = i;
+                    }
+                }
+                setupSpinnerAdapter(activeDevicePicker, names);
+                activeDevicePicker.setSelection(selectedIdx, false);
+            } else {
+                activeDevicePickerRow.setVisibility(View.GONE);
+            }
+        } finally {
+            bindingActiveControls = false;
+        }
+
+        bindActiveDeviceControls(selected);
+    }
+
+    private void bindActiveDeviceControls(BluetoothDevice device) {
+        String address = device.getAddress();
+        Prefs.Target target = prefs.targetFor(address);
+
+        activeDeviceName.setText(Devices.name(device));
+        String current = a2dp == null ? null : Codec.describeCurrent(a2dp, device);
+        String supported = a2dp == null ? null : Codec.describeSupported(a2dp, device);
+        StringBuilder status = new StringBuilder();
+        status.append("현재: ").append(current == null ? "코덱 확인 불가" : current);
+        if (supported != null) {
+            status.append("\n지원 코덱: ").append(supported);
+        }
+        activeDeviceStatus.setText(status.toString());
+
+        bindingActiveControls = true;
+        try {
+            setSpinnerIfDifferent(codecSpinner, indexOf(CODEC_VALUES, target.codecType));
+            setSpinnerIfDifferent(rateSpinner, indexOf(RATE_VALUES, target.sampleRate));
+            setSpinnerIfDifferent(bitsSpinner, indexOf(BITS_VALUES, target.bits));
+            setSpinnerIfDifferent(qualitySpinner, indexOf(QUALITY_VALUES, target.quality));
+            if (discoveryFixBox.isChecked() != target.ldacDiscoveryFix) {
+                discoveryFixBox.setChecked(target.ldacDiscoveryFix);
+            }
+            updateLdacVisibility(ldacOptions, target.codecType);
+        } finally {
+            bindingActiveControls = false;
+        }
+    }
+
+    private static void setSpinnerIfDifferent(Spinner spinner, int index) {
+        if (spinner.getSelectedItemPosition() != index) {
+            spinner.setSelection(index, false);
+        }
+    }
+
+    private void renderDeviceList(List<BluetoothDevice> connected, Map<String, Integer> registered) {
+        deviceList.removeAllViews();
 
         List<BluetoothDevice> shown = new ArrayList<>();
         for (BluetoothDevice device : adapter.getBondedDevices()) {
@@ -279,7 +560,7 @@ public class MainActivity extends Activity {
         }
         hint.setText(shown.isEmpty()
                 ? "페어링된 오디오 기기가 없어요."
-                : "등록한 기기가 LDAC으로 연결되면 위 설정으로 고정해요.");
+                : "등록한 기기마다 코덱 설정을 다르게 지정할 수 있어요. (기본값: LDAC · 96kHz · 32bit · 990kbps)");
     }
 
     private static String key(BluetoothDevice device) {
@@ -307,19 +588,44 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(8), 0, dp(8));
+        row.setPadding(0, dp(10), 0, dp(10));
+
+        StringBuilder info = new StringBuilder();
+        info.append(Devices.name(device)).append('\n');
+        info.append(status);
+        if (isRegistered) {
+            Prefs.Target target = prefs.targetFor(device.getAddress());
+            String scope = prefs.hasDeviceTarget(device.getAddress()) ? "개별" : "기본";
+            info.append("\n목표(").append(scope).append("): ").append(target.describe());
+        }
+        info.append('\n').append(device.getAddress());
 
         TextView text = new TextView(this);
         text.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        text.setText(Devices.name(device) + "\n" + status + "\n" + device.getAddress());
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        text.setText(info.toString());
         row.addView(text);
+
+        if (isRegistered) {
+            Button configBtn = new Button(this);
+            configBtn.setText("설정");
+            configBtn.setMinimumWidth(0);
+            configBtn.setMinWidth(dp(56));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMarginEnd(dp(4));
+            configBtn.setLayoutParams(lp);
+            configBtn.setOnClickListener(view -> showDeviceSettingsDialog(device, isConnected));
+            row.addView(configBtn);
+        }
 
         Button button = new Button(this);
         button.setText(isRegistered ? "해제" : "등록");
+        button.setMinimumWidth(0);
+        button.setMinWidth(dp(56));
         button.setOnClickListener(view -> {
             if (isRegistered) {
-                unregister(associationId);
+                unregister(associationId, device.getAddress());
             } else {
                 register(device);
             }
@@ -327,6 +633,107 @@ public class MainActivity extends Activity {
         row.addView(button);
 
         deviceList.addView(row);
+    }
+
+    private void showDeviceSettingsDialog(BluetoothDevice device, boolean isConnected) {
+        String address = device.getAddress();
+        Prefs.Target initial = prefs.targetFor(address);
+        final int[] chosen = {initial.codecType, initial.sampleRate, initial.bits, initial.quality};
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        if (isConnected && a2dp != null) {
+            String supported = Codec.describeSupported(a2dp, device);
+            if (supported != null) {
+                TextView supView = new TextView(this);
+                supView.setText("지원 코덱: " + supported);
+                supView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                supView.setPadding(0, 0, 0, dp(8));
+                root.addView(supView);
+            }
+        }
+
+        LinearLayout ldacBox = new LinearLayout(this);
+        ldacBox.setOrientation(LinearLayout.VERTICAL);
+
+        Spinner dialogCodecSpinner = addDialogSpinnerRow(root, "코덱", CODEC_LABELS, CODEC_VALUES, chosen[0], value -> {
+            chosen[0] = value;
+            updateLdacVisibility(ldacBox, value);
+        });
+        addDialogSpinnerRow(ldacBox, "샘플링 주파수", RATE_LABELS, RATE_VALUES, chosen[1], value -> chosen[1] = value);
+        addDialogSpinnerRow(ldacBox, "비트", BITS_LABELS, BITS_VALUES, chosen[2], value -> chosen[2] = value);
+        addDialogSpinnerRow(ldacBox, "비트레이트", QUALITY_LABELS, QUALITY_VALUES, chosen[3], value -> chosen[3] = value);
+        updateLdacVisibility(ldacBox, chosen[0]);
+        root.addView(ldacBox);
+        dialogCodecSpinner.setTag(address);
+
+        CheckBox dialogDiscoveryFixBox = new CheckBox(this);
+        dialogDiscoveryFixBox.setText("LDAC Discovery Fix");
+        dialogDiscoveryFixBox.setChecked(initial.ldacDiscoveryFix);
+        LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        checkLp.topMargin = dp(8);
+        dialogDiscoveryFixBox.setLayoutParams(checkLp);
+        root.addView(dialogDiscoveryFixBox);
+
+        TextView discoveryDesc = new TextView(this);
+        discoveryDesc.setText("LDAC 미인식 시 저볼륨 화이트 노이즈 0.5초 재생 후 재확인 (최대 5회)");
+        discoveryDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        discoveryDesc.setAlpha(0.75f);
+        discoveryDesc.setPadding(dp(32), 0, 0, dp(4));
+        root.addView(discoveryDesc);
+
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(Devices.name(device) + " 설정")
+                .setView(root)
+                .setPositiveButton(isConnected ? "저장 및 적용" : "저장", (d, which) -> {
+                    Prefs.Target updated = new Prefs.Target(
+                            chosen[0], chosen[1], chosen[2], chosen[3], dialogDiscoveryFixBox.isChecked());
+                    prefs.setDeviceTarget(address, updated);
+                    prefs.log(Devices.name(device) + ": 개별 설정 저장 (" + updated.describe() + ")");
+                    refresh();
+                    if (isConnected) {
+                        applyDevice(address);
+                    }
+                })
+                .setNegativeButton("취소", null);
+
+        if (prefs.hasDeviceTarget(address)) {
+            dialog.setNeutralButton("기본값 복원", (d, which) -> {
+                prefs.clearDeviceTarget(address);
+                prefs.log(Devices.name(device) + ": 기본값(LDAC · 96kHz · 32bit · 990kbps)으로 복원");
+                refresh();
+                if (isConnected) {
+                    applyDevice(address);
+                }
+            });
+        }
+
+        dialog.show();
+    }
+
+    private Spinner addDialogSpinnerRow(LinearLayout parent, String labelText,
+            String[] labels, int[] values, int current, IntConsumer onChange) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(48));
+
+        TextView label = new TextView(this);
+        label.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        label.setText(labelText);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        row.addView(label);
+
+        Spinner spinner = new Spinner(this);
+        spinner.setMinimumHeight(dp(48));
+        bindSpinner(spinner, labels, values, current, onChange);
+        row.addView(spinner);
+
+        parent.addView(row);
+        return spinner;
     }
 
     private int dp(int value) {
@@ -371,9 +778,10 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void unregister(int associationId) {
+    private void unregister(int associationId, String address) {
         try {
             cdm.disassociate(associationId);
+            prefs.clearDeviceTarget(address);
         } catch (RuntimeException e) {
             toast("해제 실패: " + e.getMessage());
         }
@@ -388,7 +796,49 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Applies the target settings to every connected, registered device right now. */
+    private void syncKeepWatching(boolean on) {
+        if (on) {
+            if (a2dp == null || !granted(Manifest.permission.BLUETOOTH_CONNECT)) {
+                return;
+            }
+            Map<String, Integer> registered = Devices.registered(this);
+            for (BluetoothDevice device : a2dp.getConnectedDevices()) {
+                if (!registered.containsKey(key(device))) {
+                    continue;
+                }
+                Intent service = new Intent(this, LockService.class)
+                        .setAction(LockService.ACTION_SYNC_WATCH)
+                        .putExtra(LockService.EXTRA_ADDRESS, device.getAddress());
+                try {
+                    startForegroundService(service);
+                } catch (RuntimeException e) {
+                    prefs.log("감시 시작 실패: " + e);
+                }
+            }
+        } else if (LockService.running) {
+            Intent service = new Intent(this, LockService.class)
+                    .setAction(LockService.ACTION_SYNC_WATCH);
+            try {
+                startService(service);
+            } catch (RuntimeException e) {
+                // Service already stopped.
+            }
+        }
+    }
+
+    private void applyDevice(String address) {
+        Intent service = new Intent(this, LockService.class)
+                .setAction(LockService.ACTION_APPLY)
+                .putExtra(LockService.EXTRA_ADDRESS, address);
+        try {
+            startForegroundService(service);
+            refreshSoon(1500);
+        } catch (RuntimeException e) {
+            prefs.log("서비스 시작 실패: " + e);
+        }
+    }
+
+    /** Applies each device's target settings to every connected, registered device right now. */
     private void applyNow() {
         if (a2dp == null || !granted(Manifest.permission.BLUETOOTH_CONNECT)) {
             toast("블루투스 오디오에 아직 연결하지 못했어요.");
@@ -415,6 +865,16 @@ public class MainActivity extends Activity {
             toast("연결된 등록 기기가 없어요.");
         }
         refreshSoon(2000);
+    }
+
+    private String versionLabel() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(
+                    getPackageName(), PackageManager.PackageInfoFlags.of(0));
+            return info.versionName == null ? "" : "v" + info.versionName;
+        } catch (PackageManager.NameNotFoundException e) {
+            return "";
+        }
     }
 
     private void toast(String message) {

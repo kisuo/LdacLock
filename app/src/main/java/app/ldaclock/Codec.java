@@ -8,17 +8,20 @@ import android.media.AudioManager;
 import android.os.SystemClock;
 
 import java.lang.reflect.InvocationTargetException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
- * Reads the active A2DP codec and pins the LDAC parameters.
+ * Reads the active A2DP codec and switches/pins the configured codec parameters
+ * (LDAC, AAC, aptX, SBC).
  *
  * getCodecStatus / setCodecConfigPreference are system APIs, so they are called by
  * reflection. The Bluetooth service allows them for a normal app only when the app
  * holds a Companion Device Manager association with that device.
  *
- * Two quirks seen on Samsung's Bluetooth stack shape the logic here:
+ * Two quirks seen on Samsung's Bluetooth stack shape the LDAC logic here:
  * - A sample-rate change requested while already on LDAC is accepted but not
  *   renegotiated. The rate only takes effect when the codec itself changes, so a
  *   rate change is done by switching to another codec briefly and coming back to LDAC.
@@ -33,15 +36,17 @@ final class Codec {
     static final int Q_ABR = 1003;
 
     /** Stops a tug-of-war if the phone or headset keeps reverting the setting. */
-    private static final int MAX_APPLIES = 5;
+    private static final int MAX_APPLIES = 8;
     /** How long a detour through another codec may take before it is abandoned. */
     private static final long DETOUR_TIMEOUT_MS = 15000;
-    /** How long the switch back to LDAC may take before "not on LDAC" is believed again. */
+    /** How long a codec switch may take before issuing another request. */
     private static final long RETURN_SETTLE_MS = 3000;
+    /** Brief settle delay after entering LDAC before sending the LDAC bitrate confirmation. */
+    private static final long QUALITY_SETTLE_AFTER_SWITCH_MS = 600;
     private static final long QUIET_BEFORE_SWITCH_MS = 2000;
 
     enum Outcome {
-        APPLIED, ALREADY, DETOUR, WAITING, PLAYING, RATE_STUCK, NOT_LDAC, NOT_READY, NO_PERMISSION, GAVE_UP, ERROR
+        APPLIED, ALREADY, DETOUR, WAITING, PLAYING, RATE_STUCK, UNSUPPORTED, NOT_READY, NO_PERMISSION, GAVE_UP, ERROR
     }
 
     static final class Result {
@@ -67,8 +72,8 @@ final class Codec {
                     return "음악 재생이 멈추면 샘플링 변경";
                 case RATE_STUCK:
                     return "샘플링은 기기가 바꿔 주지 않음 (현재 " + detail + ")";
-                case NOT_LDAC:
-                    return "LDAC 아님 (" + detail + "), 건너뜀";
+                case UNSUPPORTED:
+                    return detail;
                 case NOT_READY:
                     return "코덱 정보가 아직 없음";
                 case NO_PERMISSION:
@@ -85,6 +90,8 @@ final class Codec {
     private static final class Session {
         int applies;
         int lastQuality;
+        boolean needsQualityApply;
+        long ldacLandedAt;
         boolean detourUsed;
         boolean detouring;
         long detourAt;
@@ -113,14 +120,23 @@ final class Codec {
 
     /** Call when the user asks to apply again: allow a fresh round of attempts. */
     static void rearm(String address) {
+        rearm(address, false);
+    }
+
+    /**
+     * Allow a fresh round of attempts. When {@code cancelDetour} is true (e.g. an explicit
+     * target change by the user), any in-flight detour or settle wait is cleared immediately.
+     */
+    static void rearm(String address, boolean cancelDetour) {
         Session s = session(address);
-        if (s.detouring) {
+        if (s.detouring && !cancelDetour) {
             return;
         }
         s.applies = 0;
         s.detourUsed = false;
         s.detouring = false;
         s.returnUntil = 0;
+        s.ldacLandedAt = 0;
     }
 
     static void playbackStarted(String address) {
@@ -132,11 +148,94 @@ final class Codec {
         return session(address).detouring;
     }
 
+    /** True while waiting to re-confirm LDAC bitrate after switching from another codec. */
+    static boolean needsQualityConfirm(String address) {
+        return session(address).needsQualityApply;
+    }
+
     static BluetoothCodecStatus status(BluetoothA2dp a2dp, BluetoothDevice device)
             throws ReflectiveOperationException {
         return (BluetoothCodecStatus) BluetoothA2dp.class
                 .getMethod("getCodecStatus", BluetoothDevice.class)
                 .invoke(a2dp, device);
+    }
+
+    static BluetoothCodecConfig currentConfig(BluetoothA2dp a2dp, BluetoothDevice device) {
+        try {
+            BluetoothCodecStatus status = status(a2dp, device);
+            return status == null ? null : status.getCodecConfig();
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    static boolean supports(BluetoothA2dp a2dp, BluetoothDevice device, int codecType) {
+        try {
+            BluetoothCodecStatus status = status(a2dp, device);
+            if (status == null) {
+                return true;
+            }
+            BluetoothCodecConfig current = status.getCodecConfig();
+            if (current != null && current.getCodecType() == codecType) {
+                return true;
+            }
+            return selectable(status, codecType) != null;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return true;
+        }
+    }
+
+    /** Strictly checks whether the codec is currently reported as active or selectable. */
+    static boolean isCodecAvailable(BluetoothA2dp a2dp, BluetoothDevice device, int codecType) {
+        try {
+            BluetoothCodecStatus status = status(a2dp, device);
+            if (status == null) {
+                return false;
+            }
+            BluetoothCodecConfig current = status.getCodecConfig();
+            if (current != null && current.getCodecType() == codecType) {
+                return true;
+            }
+            return selectable(status, codecType) != null;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Lists selectable codecs supported by both phone and headset, or null if unavailable. */
+    static String describeSupported(BluetoothA2dp a2dp, BluetoothDevice device) {
+        try {
+            BluetoothCodecStatus status = status(a2dp, device);
+            if (status == null) {
+                return null;
+            }
+            List<String> names = new ArrayList<>();
+            int[] order = {
+                    BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC,
+                    BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX_HD,
+                    BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX,
+                    BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC,
+                    BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC
+            };
+            for (int type : order) {
+                if (selectable(status, type) != null) {
+                    names.add(codecName(type));
+                }
+            }
+            if (names.isEmpty()) {
+                return null;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < names.size(); i++) {
+                if (i > 0) {
+                    sb.append(", ");
+                }
+                sb.append(names.get(i));
+            }
+            return sb.toString();
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
     }
 
     private static void setPreference(BluetoothA2dp a2dp, BluetoothDevice device,
@@ -147,11 +246,10 @@ final class Codec {
     }
 
     /**
-     * One step toward the user's target. Does nothing unless the device is on LDAC
-     * (or is mid-detour because of an earlier step). Values the device does not offer
-     * are left as they are. Call again when the codec configuration changes.
+     * One step toward the device's target codec configuration.
+     * Switches codec when supported, and pins LDAC rate/bits/quality when target is LDAC.
      */
-    static Result apply(BluetoothA2dp a2dp, BluetoothDevice device, Prefs prefs,
+    static Result apply(BluetoothA2dp a2dp, BluetoothDevice device, Prefs.Target target,
             AudioManager audioManager) {
         Session s = session(device.getAddress());
         long now = SystemClock.elapsedRealtime();
@@ -161,101 +259,11 @@ final class Codec {
             if (current == null) {
                 return new Result(Outcome.NOT_READY, "");
             }
-            BluetoothCodecConfig ldac = selectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC);
-            int quality = prefs.quality();
-            boolean detourLive = s.detouring && now - s.detourAt < DETOUR_TIMEOUT_MS;
 
-            if (current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
-                if (detourLive && now < s.returnUntil) {
-                    // The switch back to LDAC was requested and has not landed yet.
-                    return new Result(Outcome.WAITING, "");
-                }
-                if (!detourLive || s.applies >= MAX_APPLIES) {
-                    s.detouring = false;
-                    return new Result(Outcome.NOT_LDAC, describe(current, 0));
-                }
-                if (ldac == null) {
-                    return new Result(Outcome.WAITING, "");
-                }
-                // Second half of the detour: back to LDAC, this time with the wanted rate.
-                BluetoothCodecConfig target = ldacConfig(
-                        pick(prefs.sampleRate(), ldac.getSampleRate(), BluetoothCodecConfig.SAMPLE_RATE_NONE),
-                        pick(prefs.bits(), ldac.getBitsPerSample(), BluetoothCodecConfig.BITS_PER_SAMPLE_NONE),
-                        pick(BluetoothCodecConfig.CHANNEL_MODE_STEREO, ldac.getChannelMode(),
-                                BluetoothCodecConfig.CHANNEL_MODE_NONE),
-                        quality);
-                setPreference(a2dp, device, target);
-                s.returnUntil = now + RETURN_SETTLE_MS;
-                s.applies++;
-                s.lastQuality = quality;
-                return new Result(Outcome.APPLIED, describe(target, 0));
+            if (!target.isLdac()) {
+                return applyNonLdac(a2dp, device, status, current, target, s, now);
             }
-
-            if (detourLive && s.returnUntil == 0) {
-                return new Result(Outcome.WAITING, "");
-            }
-            s.detouring = false;
-            s.returnUntil = 0;
-
-            int capRate = ldac == null ? 0 : ldac.getSampleRate();
-            int rate = pick(prefs.sampleRate(), capRate, current.getSampleRate());
-            int bits = pick(prefs.bits(), ldac == null ? 0 : ldac.getBitsPerSample(), current.getBitsPerSample());
-            int channel = pick(BluetoothCodecConfig.CHANNEL_MODE_STEREO,
-                    ldac == null ? 0 : ldac.getChannelMode(), current.getChannelMode());
-
-            boolean rateDiffers = current.getSampleRate() != rate;
-            boolean rateStuck = false;
-            if (rateDiffers && s.detourUsed) {
-                // The rate change was already tried this round; keep what the device insists on.
-                rateStuck = true;
-                rate = current.getSampleRate();
-                rateDiffers = false;
-            }
-            boolean same = !rateDiffers
-                    && current.getBitsPerSample() == bits
-                    && effectiveQuality(current, s) == quality;
-            if (same) {
-                return new Result(rateStuck ? Outcome.RATE_STUCK : Outcome.ALREADY,
-                        describe(current, s.lastQuality));
-            }
-            if (s.applies >= MAX_APPLIES) {
-                return new Result(Outcome.GAVE_UP, describe(current, s.lastQuality));
-            }
-
-            if (rateDiffers) {
-                // Music can already be playing on the phone before A2DP reports it.
-                if (a2dp.isA2dpPlaying(device) || audioManager.isMusicActive()) {
-                    s.quietSince = -1;
-                    return new Result(Outcome.PLAYING, "");
-                }
-                if (s.quietSince < 0) {
-                    s.quietSince = now;
-                }
-                if (now - s.quietSince < QUIET_BEFORE_SWITCH_MS) {
-                    return new Result(Outcome.WAITING, "");
-                }
-                int other = detourCodec(status);
-                if (other >= 0) {
-                    // First half of the detour; the way back sets every value at once.
-                    setPreference(a2dp, device, new BluetoothCodecConfig.Builder()
-                            .setCodecType(other)
-                            .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
-                            .build());
-                    s.detourUsed = true;
-                    s.detouring = true;
-                    s.detourAt = now;
-                    s.applies++;
-                    return new Result(Outcome.DETOUR, codecName(other));
-                }
-                // No other codec to step onto: ask directly and accept what the stack does.
-            }
-
-            BluetoothCodecConfig target = ldacConfig(rate, bits, channel, quality);
-            setPreference(a2dp, device, target);
-            s.detourUsed |= rateDiffers;
-            s.applies++;
-            s.lastQuality = quality;
-            return new Result(Outcome.APPLIED, describe(target, 0));
+            return applyLdac(a2dp, device, status, current, target, audioManager, s, now);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             if (cause instanceof SecurityException) {
@@ -267,6 +275,165 @@ final class Codec {
         } catch (ReflectiveOperationException | RuntimeException e) {
             return new Result(Outcome.ERROR, e.toString());
         }
+    }
+
+    private static Result applyNonLdac(BluetoothA2dp a2dp, BluetoothDevice device,
+            BluetoothCodecStatus status, BluetoothCodecConfig current,
+            Prefs.Target target, Session s, long now) throws ReflectiveOperationException {
+        s.detouring = false;
+        if (current.getCodecType() == target.codecType) {
+            s.returnUntil = 0;
+            return new Result(Outcome.ALREADY, describe(current, 0));
+        }
+        if (now < s.returnUntil) {
+            return new Result(Outcome.WAITING, "");
+        }
+        BluetoothCodecConfig cap = selectable(status, target.codecType);
+        if (cap == null) {
+            return new Result(Outcome.UNSUPPORTED,
+                    codecName(target.codecType) + " 미지원 (현재 " + describe(current, s.lastQuality) + ")");
+        }
+        if (s.applies >= MAX_APPLIES) {
+            return new Result(Outcome.GAVE_UP, describe(current, s.lastQuality));
+        }
+        BluetoothCodecConfig req = new BluetoothCodecConfig.Builder()
+                .setCodecType(target.codecType)
+                .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
+                .build();
+        setPreference(a2dp, device, req);
+        s.returnUntil = now + RETURN_SETTLE_MS;
+        s.applies++;
+        s.lastQuality = 0;
+        s.needsQualityApply = false;
+        s.ldacLandedAt = 0;
+        return new Result(Outcome.APPLIED, codecName(target.codecType));
+    }
+
+    private static Result applyLdac(BluetoothA2dp a2dp, BluetoothDevice device,
+            BluetoothCodecStatus status, BluetoothCodecConfig current,
+            Prefs.Target target, AudioManager audioManager, Session s, long now)
+            throws ReflectiveOperationException {
+        BluetoothCodecConfig ldac = selectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC);
+        int quality = target.quality;
+        boolean detourLive = s.detouring && now - s.detourAt < DETOUR_TIMEOUT_MS;
+
+        if (current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
+            if (now < s.returnUntil) {
+                // Switch to LDAC was already requested and has not landed yet.
+                return new Result(Outcome.WAITING, "");
+            }
+            if (ldac == null) {
+                if (detourLive) {
+                    return new Result(Outcome.WAITING, "");
+                }
+                s.detouring = false;
+                return new Result(Outcome.UNSUPPORTED,
+                        "LDAC 미지원 (현재 " + describe(current, 0) + ")");
+            }
+            if (s.applies >= MAX_APPLIES) {
+                s.detouring = false;
+                return new Result(Outcome.GAVE_UP, describe(current, 0));
+            }
+            // Switch directly to LDAC with the target rate, bits, and quality.
+            // Samsung's Bluetooth stack often resets LDAC bitrate (codecSpecific1) to ABR during
+            // a codec-type transition, so mark needsQualityApply to re-confirm bitrate once on LDAC.
+            BluetoothCodecConfig req = ldacConfig(
+                    pick(target.sampleRate, ldac.getSampleRate(), BluetoothCodecConfig.SAMPLE_RATE_NONE),
+                    pick(target.bits, ldac.getBitsPerSample(), BluetoothCodecConfig.BITS_PER_SAMPLE_NONE),
+                    pick(BluetoothCodecConfig.CHANNEL_MODE_STEREO, ldac.getChannelMode(),
+                            BluetoothCodecConfig.CHANNEL_MODE_NONE),
+                    quality);
+            setPreference(a2dp, device, req);
+            s.returnUntil = now + RETURN_SETTLE_MS;
+            s.applies++;
+            s.lastQuality = 0;
+            s.needsQualityApply = true;
+            s.ldacLandedAt = 0;
+            return new Result(Outcome.APPLIED, describe(req, 0));
+        }
+
+        if (detourLive && s.returnUntil == 0) {
+            return new Result(Outcome.WAITING, "");
+        }
+        s.detouring = false;
+        s.returnUntil = 0;
+
+        int capRate = ldac == null ? 0 : ldac.getSampleRate();
+        int rate = pick(target.sampleRate, capRate, current.getSampleRate());
+        int bits = pick(target.bits, ldac == null ? 0 : ldac.getBitsPerSample(), current.getBitsPerSample());
+        int channel = pick(BluetoothCodecConfig.CHANNEL_MODE_STEREO,
+                ldac == null ? 0 : ldac.getChannelMode(), current.getChannelMode());
+
+        boolean rateDiffers = current.getSampleRate() != rate;
+        boolean rateStuck = false;
+        if (rateDiffers && s.detourUsed) {
+            // The rate change was already tried this round; keep what the device insists on.
+            rateStuck = true;
+            rate = current.getSampleRate();
+            rateDiffers = false;
+        }
+        boolean same = !rateDiffers
+                && !s.needsQualityApply
+                && current.getBitsPerSample() == bits
+                && effectiveQuality(current, s) == quality;
+        if (same) {
+            return new Result(rateStuck ? Outcome.RATE_STUCK : Outcome.ALREADY,
+                    describe(current, s.lastQuality));
+        }
+        if (s.applies >= MAX_APPLIES) {
+            return new Result(Outcome.GAVE_UP, describe(current, s.lastQuality));
+        }
+
+        if (rateDiffers) {
+            // Music can already be playing on the phone before A2DP reports it.
+            if (a2dp.isA2dpPlaying(device) || audioManager.isMusicActive()) {
+                s.quietSince = -1;
+                return new Result(Outcome.PLAYING, "");
+            }
+            if (s.quietSince < 0) {
+                s.quietSince = now;
+            }
+            if (now - s.quietSince < QUIET_BEFORE_SWITCH_MS) {
+                return new Result(Outcome.WAITING, "");
+            }
+            int other = detourCodec(status);
+            if (other >= 0) {
+                // First half of the detour; the way back sets every value at once.
+                setPreference(a2dp, device, new BluetoothCodecConfig.Builder()
+                        .setCodecType(other)
+                        .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
+                        .build());
+                s.detourUsed = true;
+                s.detouring = true;
+                s.detourAt = now;
+                s.applies++;
+                s.lastQuality = 0;
+                s.needsQualityApply = false;
+                s.ldacLandedAt = 0;
+                return new Result(Outcome.DETOUR, codecName(other));
+            }
+            // No other codec to step onto: ask directly and accept what the stack does.
+        }
+
+        boolean confirmingQuality = s.needsQualityApply;
+        if (confirmingQuality) {
+            if (s.ldacLandedAt == 0) {
+                s.ldacLandedAt = now;
+            }
+            if (now - s.ldacLandedAt < QUALITY_SETTLE_AFTER_SWITCH_MS) {
+                return new Result(Outcome.WAITING, "");
+            }
+        }
+
+        BluetoothCodecConfig req = ldacConfig(rate, bits, channel, quality);
+        setPreference(a2dp, device, req);
+        s.detourUsed |= rateDiffers;
+        s.applies++;
+        s.lastQuality = quality;
+        s.needsQualityApply = false;
+        s.ldacLandedAt = 0;
+        String desc = describe(req, 0);
+        return new Result(Outcome.APPLIED, confirmingQuality ? desc + " (비트레이트 확정)" : desc);
     }
 
     private static BluetoothCodecConfig ldacConfig(int rate, int bits, int channel, int quality) {
@@ -340,7 +507,7 @@ final class Codec {
         return sb.toString();
     }
 
-    private static String codecName(int type) {
+    static String codecName(int type) {
         switch (type) {
             case BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC:
                 return "SBC";

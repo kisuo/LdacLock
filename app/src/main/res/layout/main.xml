@@ -14,12 +14,27 @@
             android:orientation="vertical"
             android:padding="20dp">
 
-            <TextView
-                android:layout_width="wrap_content"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/app_name"
-                android:textSize="26sp"
-                android:textStyle="bold" />
+                android:baselineAligned="true"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/app_name"
+                    android:textSize="26sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/version"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:alpha="0.6"
+                    android:textSize="13sp" />
+            </LinearLayout>
 
             <Switch
                 android:id="@+id/enabled"
@@ -27,59 +42,153 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
                 android:minHeight="48dp"
-                android:text="LDAC으로 연결되면 자동으로 고정"
+                android:text="연결되면 설정한 코덱으로 자동 고정"
                 android:textSize="16sp" />
 
             <TextView
                 style="@style/SectionTitle"
-                android:text="LDAC 목표 설정" />
+                android:text="현재 연결된 기기 설정" />
 
-            <LinearLayout style="@style/SettingRow">
+            <TextView
+                android:id="@+id/active_device_empty"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="4dp"
+                android:paddingBottom="8dp"
+                android:textSize="14sp" />
+
+            <LinearLayout
+                android:id="@+id/active_controls"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/active_device_picker_row"
+                    style="@style/SettingRow"
+                    android:visibility="gone">
+
+                    <TextView
+                        style="@style/SettingLabel"
+                        android:text="대상 기기" />
+
+                    <Spinner
+                        android:id="@+id/active_device_picker"
+                        style="@style/SettingSpinner" />
+                </LinearLayout>
 
                 <TextView
-                    style="@style/SettingLabel"
-                    android:text="샘플링 주파수" />
-
-                <Spinner
-                    android:id="@+id/rate"
-                    style="@style/SettingSpinner" />
-            </LinearLayout>
-
-            <LinearLayout style="@style/SettingRow">
+                    android:id="@+id/active_device_name"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingTop="4dp"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
 
                 <TextView
-                    style="@style/SettingLabel"
-                    android:text="비트" />
+                    android:id="@+id/active_device_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingBottom="8dp"
+                    android:textSize="13sp" />
 
-                <Spinner
-                    android:id="@+id/bits"
-                    style="@style/SettingSpinner" />
-            </LinearLayout>
+                <LinearLayout style="@style/SettingRow">
 
-            <LinearLayout style="@style/SettingRow">
+                    <TextView
+                        style="@style/SettingLabel"
+                        android:text="코덱" />
+
+                    <Spinner
+                        android:id="@+id/codec"
+                        style="@style/SettingSpinner" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/ldac_options"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <LinearLayout style="@style/SettingRow">
+
+                        <TextView
+                            style="@style/SettingLabel"
+                            android:text="샘플링 주파수" />
+
+                        <Spinner
+                            android:id="@+id/rate"
+                            style="@style/SettingSpinner" />
+                    </LinearLayout>
+
+                    <LinearLayout style="@style/SettingRow">
+
+                        <TextView
+                            style="@style/SettingLabel"
+                            android:text="비트" />
+
+                        <Spinner
+                            android:id="@+id/bits"
+                            style="@style/SettingSpinner" />
+                    </LinearLayout>
+
+                    <LinearLayout style="@style/SettingRow">
+
+                        <TextView
+                            style="@style/SettingLabel"
+                            android:text="비트레이트" />
+
+                        <Spinner
+                            android:id="@+id/quality"
+                            style="@style/SettingSpinner" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <CheckBox
+                    android:id="@+id/discovery_fix"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="44dp"
+                    android:text="LDAC Discovery Fix" />
 
                 <TextView
-                    style="@style/SettingLabel"
-                    android:text="비트레이트" />
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:alpha="0.75"
+                    android:paddingStart="32dp"
+                    android:paddingBottom="8dp"
+                    android:text="LDAC 미인식 시 저볼륨 화이트 노이즈 0.5초 재생 후 재확인 (최대 5회)"
+                    android:textSize="12sp" />
 
-                <Spinner
-                    android:id="@+id/quality"
-                    style="@style/SettingSpinner" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/apply"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="지금 적용" />
+
+                    <Button
+                        android:id="@+id/reset_default"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="기본값" />
+                </LinearLayout>
             </LinearLayout>
 
             <CheckBox
                 android:id="@+id/keep"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:minHeight="48dp"
-                android:text="연결돼 있는 동안 계속 감시 (알림이 계속 떠 있어요)" />
-
-            <Button
-                android:id="@+id/apply"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="지금 적용" />
+                android:minHeight="48dp"
+                android:text="연결돼 있는 동안 계속 감시 (상단바 알림 + 빠른 전환)" />
 
             <TextView
                 style="@style/SectionTitle"
