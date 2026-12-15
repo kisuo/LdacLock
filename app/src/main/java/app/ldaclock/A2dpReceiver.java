@@ -38,7 +38,7 @@ public class A2dpReceiver extends BroadcastReceiver {
             try {
                 context.startForegroundService(service);
             } catch (RuntimeException e) {
-                prefs.log("서비스 시작 실패: " + e);
+                prefs.log(context.getString(R.string.log_service_start_failed, e.toString()));
             }
         } else if (state == BluetoothProfile.STATE_DISCONNECTED && LockService.running) {
             String serviceAction = isLeAudio

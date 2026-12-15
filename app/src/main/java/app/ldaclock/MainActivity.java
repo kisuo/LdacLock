@@ -68,9 +68,8 @@ public class MainActivity extends Activity {
     private static final int[] BITS_VALUES = {
             BluetoothCodecConfig.BITS_PER_SAMPLE_16, BluetoothCodecConfig.BITS_PER_SAMPLE_24,
             BluetoothCodecConfig.BITS_PER_SAMPLE_32};
-    private static final String[] QUALITY_LABELS = {
-            "990kbps (음질 우선)", "660kbps (표준)", "330kbps (연결 우선)", "ABR (자동 가변)"};
     private static final int[] QUALITY_VALUES = {Codec.Q_990, Codec.Q_660, Codec.Q_330, Codec.Q_ABR};
+    private String[] qualityLabels;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refreshRunnable = this::refresh;
@@ -197,10 +196,16 @@ public class MainActivity extends Activity {
             syncKeepWatching(on);
         });
 
+        qualityLabels = new String[] {
+                getString(R.string.quality_990),
+                getString(R.string.quality_660),
+                getString(R.string.quality_330),
+                getString(R.string.quality_abr)
+        };
         setupSpinnerAdapter(codecSpinner, CODEC_LABELS);
         setupSpinnerAdapter(rateSpinner, RATE_LABELS);
         setupSpinnerAdapter(bitsSpinner, BITS_LABELS);
-        setupSpinnerAdapter(qualitySpinner, QUALITY_LABELS);
+        setupSpinnerAdapter(qualitySpinner, qualityLabels);
 
         codecSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(true)));
         rateSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(false)));
@@ -229,7 +234,7 @@ public class MainActivity extends Activity {
             if (selectedActiveAddress != null) {
                 BluetoothDevice dev = findActiveDevice(selectedActiveAddress);
                 if (isLeAudioConnected(dev)) {
-                    toast("LE Audio (LC3) 연결 중에는 블루투스 설정에서 LE 오디오를 끈 뒤 적용할 수 있어요.");
+                    toast(getString(R.string.toast_le_audio_apply_blocked));
                     return;
                 }
                 Prefs.Target saved = prefs.targetFor(selectedActiveAddress);
@@ -252,7 +257,7 @@ public class MainActivity extends Activity {
             prefs.clearDeviceTarget(selectedActiveAddress);
             BluetoothDevice dev = findActiveDevice(selectedActiveAddress);
             String name = dev != null ? Devices.name(dev) : selectedActiveAddress;
-            prefs.log(name + ": 기본값(LDAC · 96kHz · 32bit · 990kbps)으로 복원");
+            prefs.log(getString(R.string.log_device_restored_default, name));
             refresh();
             if (!isLeAudioConnected(dev)) {
                 applyDevice(selectedActiveAddress);
@@ -540,7 +545,7 @@ public class MainActivity extends Activity {
         try {
             startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
         } catch (RuntimeException e) {
-            toast("블루투스 설정을 열지 못했어요.");
+            toast(getString(R.string.toast_bt_settings_failed));
         }
     }
 
@@ -550,24 +555,24 @@ public class MainActivity extends Activity {
     }
 
     private void refresh() {
-        logView.setText(prefs.logText().isEmpty() ? "아직 기록이 없어요." : prefs.logText());
+        logView.setText(prefs.logText().isEmpty() ? getString(R.string.log_empty) : prefs.logText());
 
         if (adapter == null) {
             deviceList.removeAllViews();
-            showNoActiveDevice("이 기기는 블루투스를 지원하지 않아요.");
-            hint.setText("이 기기는 블루투스를 지원하지 않아요.");
+            showNoActiveDevice(getString(R.string.err_no_bluetooth));
+            hint.setText(R.string.err_no_bluetooth);
             return;
         }
         if (!granted(Manifest.permission.BLUETOOTH_CONNECT)) {
             deviceList.removeAllViews();
-            showNoActiveDevice("'근처 기기' 권한을 허용해야 현재 연결 기기를 확인할 수 있어요.");
-            hint.setText("'근처 기기' 권한을 허용해야 기기 목록을 볼 수 있어요.");
+            showNoActiveDevice(getString(R.string.err_no_bt_permission_active));
+            hint.setText(R.string.err_no_bt_permission_list);
             return;
         }
         if (!adapter.isEnabled()) {
             deviceList.removeAllViews();
-            showNoActiveDevice("블루투스가 꺼져 있어요.");
-            hint.setText("블루투스가 꺼져 있어요.");
+            showNoActiveDevice(getString(R.string.err_bt_off));
+            hint.setText(R.string.err_bt_off);
             return;
         }
 
@@ -604,9 +609,9 @@ public class MainActivity extends Activity {
         }
 
         if (activeConnectedDevices.isEmpty()) {
-            String msg = connected.isEmpty()
-                    ? "연결된 등록 기기가 없어요.\n기기를 연결하거나 아래 목록의 '설정' 버튼으로 미리 설정할 수 있어요."
-                    : "연결된 기기가 아직 등록되지 않았어요.\n아래 기기 목록에서 '등록'을 누르면 여기에서 바로 설정할 수 있어요.";
+            String msg = getString(connected.isEmpty()
+                    ? R.string.empty_no_connected_registered
+                    : R.string.empty_connected_unregistered);
             showNoActiveDevice(msg);
             return;
         }
@@ -652,22 +657,23 @@ public class MainActivity extends Activity {
         activeDeviceName.setText(Devices.name(device));
         boolean onLeAudio = isLeAudioConnected(device);
         if (onLeAudio) {
-            activeDeviceStatus.setText("현재: LE Audio (LC3)");
+            activeDeviceStatus.setText(getString(R.string.status_current, "LE Audio (LC3)"));
             leAudioBanner.setVisibility(View.VISIBLE);
             applyButton.setEnabled(false);
-            applyButton.setText("LE Audio (LC3) 연결 중");
+            applyButton.setText(R.string.btn_le_audio_connected);
         } else {
-            String current = a2dp == null ? null : Codec.describeCurrent(a2dp, device);
-            String supported = a2dp == null ? null : Codec.describeSupported(a2dp, device);
+            String current = a2dp == null ? null : Codec.describeCurrent(this, a2dp, device);
+            String supported = a2dp == null ? null : Codec.describeSupported(this, a2dp, device);
             StringBuilder status = new StringBuilder();
-            status.append("현재: ").append(current == null ? "코덱 확인 불가" : current);
+            status.append(getString(R.string.status_current,
+                    current == null ? getString(R.string.codec_unavailable) : current));
             if (supported != null) {
-                status.append("\n지원 코덱: ").append(supported);
+                status.append('\n').append(getString(R.string.status_supported, supported));
             }
             activeDeviceStatus.setText(status.toString());
             leAudioBanner.setVisibility(View.GONE);
             applyButton.setEnabled(true);
-            applyButton.setText("지금 적용");
+            applyButton.setText(R.string.btn_apply_now);
         }
 
         CodecChoices choices = codecChoicesFor(device, true, onLeAudio);
@@ -724,9 +730,7 @@ public class MainActivity extends Activity {
         for (BluetoothDevice device : shown) {
             addRow(device, connected.contains(device), registered.get(key(device)));
         }
-        hint.setText(shown.isEmpty()
-                ? "페어링된 오디오 기기가 없어요."
-                : "등록한 기기마다 코덱 설정을 다르게 지정할 수 있어요. (기본값: LDAC · 96kHz · 32bit · 990kbps)");
+        hint.setText(shown.isEmpty() ? R.string.hint_no_paired_audio : R.string.hint_per_device);
     }
 
     private static String key(BluetoothDevice device) {
@@ -744,16 +748,19 @@ public class MainActivity extends Activity {
         boolean onLeAudio = isLeAudioConnected(device);
         String status;
         if (onLeAudio && isRegistered) {
-            status = "연결됨 · LE Audio (LC3)";
+            status = getString(R.string.row_connected_le_registered);
         } else if (onLeAudio) {
-            status = "연결됨 (LE Audio) · 등록 필요";
+            status = getString(R.string.row_connected_le_unregistered);
         } else if (isConnected && isRegistered) {
-            String codec = a2dp == null ? null : Codec.describeCurrent(a2dp, device);
-            status = "연결됨 · " + (codec == null ? "코덱 확인 불가" : codec);
+            String codec = a2dp == null ? null : Codec.describeCurrent(this, a2dp, device);
+            status = getString(R.string.row_connected_a2dp_registered,
+                    codec == null ? getString(R.string.codec_unavailable) : codec);
         } else if (isConnected) {
-            status = "연결됨 · 등록 필요";
+            status = getString(R.string.row_connected_unregistered);
         } else {
-            status = isRegistered ? "등록됨 · 연결 안 됨" : "연결 안 됨";
+            status = getString(isRegistered
+                    ? R.string.row_disconnected_registered
+                    : R.string.row_disconnected_unregistered);
         }
 
         LinearLayout row = new LinearLayout(this);
@@ -766,8 +773,9 @@ public class MainActivity extends Activity {
         info.append(status);
         if (isRegistered) {
             Prefs.Target target = prefs.targetFor(device.getAddress());
-            String scope = prefs.hasDeviceTarget(device.getAddress()) ? "개별" : "기본";
-            info.append("\n목표(").append(scope).append("): ").append(target.describe());
+            String scope = getString(prefs.hasDeviceTarget(device.getAddress())
+                    ? R.string.scope_custom : R.string.scope_default);
+            info.append('\n').append(getString(R.string.row_target, scope, target.describe(this)));
         }
         info.append('\n').append(device.getAddress());
 
@@ -779,7 +787,7 @@ public class MainActivity extends Activity {
 
         if (isRegistered) {
             Button configBtn = new Button(this);
-            configBtn.setText("설정");
+            configBtn.setText(R.string.btn_settings);
             configBtn.setMinimumWidth(0);
             configBtn.setMinWidth(dp(56));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -791,7 +799,7 @@ public class MainActivity extends Activity {
         }
 
         Button button = new Button(this);
-        button.setText(isRegistered ? "해제" : "등록");
+        button.setText(isRegistered ? R.string.btn_unregister : R.string.btn_register);
         button.setMinimumWidth(0);
         button.setMinWidth(dp(56));
         button.setOnClickListener(view -> {
@@ -819,15 +827,15 @@ public class MainActivity extends Activity {
         boolean canApplyNow = isConnected && !onLeAudio;
         if (onLeAudio) {
             TextView leNote = new TextView(this);
-            leNote.setText("현재 LE Audio (LC3) 연결 중 — 저장된 설정은 A2DP(LDAC 등) 전환 후 적용돼요.");
+            leNote.setText(R.string.le_audio_dialog_note);
             leNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             leNote.setPadding(0, 0, 0, dp(8));
             root.addView(leNote);
         } else if (isConnected && a2dp != null) {
-            String supported = Codec.describeSupported(a2dp, device);
+            String supported = Codec.describeSupported(this, a2dp, device);
             if (supported != null) {
                 TextView supView = new TextView(this);
-                supView.setText("지원 코덱: " + supported);
+                supView.setText(getString(R.string.status_supported, supported));
                 supView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
                 supView.setPadding(0, 0, 0, dp(8));
                 root.addView(supView);
@@ -839,34 +847,39 @@ public class MainActivity extends Activity {
 
         CodecChoices initialChoices = codecChoicesFor(device, isConnected, onLeAudio);
         chosen[0] = pickDisplayCodec(initialChoices.values, chosen[0], device);
-        addDialogSpinnerRow(root, "코덱", initialChoices.labels, initialChoices.values, chosen[0], value -> {
-            chosen[0] = value;
-            updateLdacVisibility(ldacBox, value);
-        });
-        addDialogSpinnerRow(ldacBox, "샘플링 주파수", RATE_LABELS, RATE_VALUES, chosen[1], value -> chosen[1] = value);
-        addDialogSpinnerRow(ldacBox, "비트", BITS_LABELS, BITS_VALUES, chosen[2], value -> chosen[2] = value);
-        addDialogSpinnerRow(ldacBox, "비트레이트", QUALITY_LABELS, QUALITY_VALUES, chosen[3], value -> chosen[3] = value);
+        addDialogSpinnerRow(root, getString(R.string.label_codec),
+                initialChoices.labels, initialChoices.values, chosen[0], value -> {
+                    chosen[0] = value;
+                    updateLdacVisibility(ldacBox, value);
+                });
+        addDialogSpinnerRow(ldacBox, getString(R.string.label_sample_rate),
+                RATE_LABELS, RATE_VALUES, chosen[1], value -> chosen[1] = value);
+        addDialogSpinnerRow(ldacBox, getString(R.string.label_bits),
+                BITS_LABELS, BITS_VALUES, chosen[2], value -> chosen[2] = value);
+        addDialogSpinnerRow(ldacBox, getString(R.string.label_bitrate),
+                qualityLabels, QUALITY_VALUES, chosen[3], value -> chosen[3] = value);
         updateLdacVisibility(ldacBox, chosen[0]);
         root.addView(ldacBox);
 
         AlertDialog.Builder dialog = new AlertDialog.Builder(this)
-                .setTitle(Devices.name(device) + " 설정")
+                .setTitle(getString(R.string.dialog_device_title, Devices.name(device)))
                 .setView(root)
-                .setPositiveButton(canApplyNow ? "저장 및 적용" : "저장", (d, which) -> {
+                .setPositiveButton(canApplyNow ? R.string.btn_save_and_apply : R.string.btn_save, (d, which) -> {
                     Prefs.Target updated = new Prefs.Target(chosen[0], chosen[1], chosen[2], chosen[3]);
                     prefs.setDeviceTarget(address, updated);
-                    prefs.log(Devices.name(device) + ": 개별 설정 저장 (" + updated.describe() + ")");
+                    prefs.log(getString(R.string.log_device_saved,
+                            Devices.name(device), updated.describe(MainActivity.this)));
                     refresh();
                     if (canApplyNow) {
                         applyDevice(address);
                     }
                 })
-                .setNegativeButton("취소", null);
+                .setNegativeButton(R.string.btn_cancel, null);
 
         if (prefs.hasDeviceTarget(address)) {
-            dialog.setNeutralButton("기본값 복원", (d, which) -> {
+            dialog.setNeutralButton(R.string.btn_restore_default, (d, which) -> {
                 prefs.clearDeviceTarget(address);
-                prefs.log(Devices.name(device) + ": 기본값(LDAC · 96kHz · 32bit · 990kbps)으로 복원");
+                prefs.log(getString(R.string.log_device_restored_default, Devices.name(device)));
                 refresh();
                 if (canApplyNow) {
                     applyDevice(address);
@@ -905,7 +918,7 @@ public class MainActivity extends Activity {
     /** Asks the system to associate the device with this app; the user confirms in a system dialog. */
     private void register(BluetoothDevice device) {
         if (cdm == null) {
-            toast("이 기기는 기기 등록(컴패니언)을 지원하지 않아요.");
+            toast(getString(R.string.toast_no_cdm));
             return;
         }
         pendingRegisterAddress = device.getAddress();
@@ -923,14 +936,14 @@ public class MainActivity extends Activity {
                     startIntentSenderForResult(chooser, REQ_ASSOCIATE, null, 0, 0, 0);
                 } catch (IntentSender.SendIntentException e) {
                     pendingRegisterAddress = null;
-                    toast("등록 창을 열지 못했어요.");
+                    toast(getString(R.string.toast_register_dialog_failed));
                 }
             }
 
             @Override
             public void onAssociationCreated(AssociationInfo info) {
                 pendingRegisterAddress = null;
-                prefs.log(Devices.name(device) + ": 기기 등록됨");
+                prefs.log(getString(R.string.log_device_registered, Devices.name(device)));
                 refresh();
                 // Give the Bluetooth stack a moment to see the new association, then run discovery/apply.
                 scheduleNewlyRegisteredApply(device.getAddress());
@@ -939,7 +952,7 @@ public class MainActivity extends Activity {
             @Override
             public void onFailure(CharSequence error) {
                 pendingRegisterAddress = null;
-                toast("등록 실패: " + error);
+                toast(getString(R.string.toast_register_failed, String.valueOf(error)));
             }
         });
     }
@@ -971,7 +984,7 @@ public class MainActivity extends Activity {
                 try {
                     startForegroundService(service);
                 } catch (RuntimeException e) {
-                    prefs.log("감시 시작 실패: " + e);
+                    prefs.log(getString(R.string.log_watch_start_failed, e.toString()));
                 }
             }
             return;
@@ -998,7 +1011,7 @@ public class MainActivity extends Activity {
                 }
             }
         } catch (RuntimeException e) {
-            toast("해제 실패: " + e.getMessage());
+            toast(getString(R.string.toast_unregister_failed, String.valueOf(e.getMessage())));
         }
         refresh();
     }
@@ -1042,7 +1055,7 @@ public class MainActivity extends Activity {
                 try {
                     startForegroundService(service);
                 } catch (RuntimeException e) {
-                    prefs.log("감시 시작 실패: " + e);
+                    prefs.log(getString(R.string.log_watch_start_failed, e.toString()));
                 }
             }
         } else if (LockService.running) {
@@ -1064,14 +1077,14 @@ public class MainActivity extends Activity {
             startForegroundService(service);
             refreshSoon(1500);
         } catch (RuntimeException e) {
-            prefs.log("서비스 시작 실패: " + e);
+            prefs.log(getString(R.string.log_service_start_failed, e.toString()));
         }
     }
 
     /** Applies each device's target settings to every connected, registered device right now. */
     private void applyNow() {
         if (a2dp == null || !granted(Manifest.permission.BLUETOOTH_CONNECT)) {
-            toast("블루투스 오디오에 아직 연결하지 못했어요.");
+            toast(getString(R.string.toast_a2dp_not_ready));
             return;
         }
         Map<String, Integer> registered = Devices.registered(this);
@@ -1093,13 +1106,13 @@ public class MainActivity extends Activity {
                 startForegroundService(service);
                 handled++;
             } catch (RuntimeException e) {
-                prefs.log("서비스 시작 실패: " + e);
+                prefs.log(getString(R.string.log_service_start_failed, e.toString()));
             }
         }
         if (handled == 0) {
-            toast(skippedLeAudio > 0
-                    ? "LE Audio (LC3) 연결 중이라 A2DP 설정을 건너뛰었어요."
-                    : "연결된 등록 기기가 없어요.");
+            toast(getString(skippedLeAudio > 0
+                    ? R.string.toast_skipped_le_audio
+                    : R.string.toast_no_connected_registered));
         }
         refreshSoon(2000);
     }

@@ -55,7 +55,7 @@
 
             <TextView
                 style="@style/SectionTitle"
-                android:text="🎧 연결된 기기 설정" />
+                android:text="@string/section_connected_device" />
 
             <TextView
                 android:id="@+id/active_device_empty"
@@ -79,7 +79,7 @@
 
                     <TextView
                         style="@style/SettingLabel"
-                        android:text="대상 기기" />
+                        android:text="@string/label_target_device" />
 
                     <Spinner
                         android:id="@+id/active_device_picker"
@@ -113,7 +113,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:alpha="0.85"
-                        android:text="현재 LE Audio (LC3)로 연결되어 있어요. LC3 연결 중에는 A2DP 설정을 적용하지 않으며, LDAC 전환은 시스템 블루투스 설정에서 LE 오디오를 꺼 주세요."
+                        android:text="@string/le_audio_banner_text"
                         android:textSize="13sp" />
 
                     <Button
@@ -121,14 +121,14 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
-                        android:text="블루투스 설정 열기" />
+                        android:text="@string/btn_open_bt_settings" />
                 </LinearLayout>
 
                 <LinearLayout style="@style/SettingRow">
 
                     <TextView
                         style="@style/SettingLabel"
-                        android:text="코덱" />
+                        android:text="@string/label_codec" />
 
                     <Spinner
                         android:id="@+id/codec"
@@ -145,7 +145,7 @@
 
                         <TextView
                             style="@style/SettingLabel"
-                            android:text="샘플링 주파수" />
+                            android:text="@string/label_sample_rate" />
 
                         <Spinner
                             android:id="@+id/rate"
@@ -156,7 +156,7 @@
 
                         <TextView
                             style="@style/SettingLabel"
-                            android:text="비트" />
+                            android:text="@string/label_bits" />
 
                         <Spinner
                             android:id="@+id/bits"
@@ -167,7 +167,7 @@
 
                         <TextView
                             style="@style/SettingLabel"
-                            android:text="비트레이트" />
+                            android:text="@string/label_bitrate" />
 
                         <Spinner
                             android:id="@+id/quality"
@@ -186,14 +186,14 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="지금 적용" />
+                        android:text="@string/btn_apply_now" />
 
                     <Button
                         android:id="@+id/reset_default"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"
-                        android:text="기본값" />
+                        android:text="@string/btn_default" />
                 </LinearLayout>
             </LinearLayout>
 
@@ -201,14 +201,14 @@
 
             <TextView
                 style="@style/SectionTitle"
-                android:text="⚙️ 동작 설정" />
+                android:text="@string/section_behavior" />
 
             <Switch
                 android:id="@+id/enabled"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
-                android:text="연결되면 설정한 코덱으로 자동 고정"
+                android:text="@string/switch_auto_lock"
                 android:textSize="15sp" />
 
             <Switch
@@ -216,7 +216,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
-                android:text="연결되어 있는 동안 계속 감시 (상단바 알림 + 빠른 전환)"
+                android:text="@string/switch_keep_watching"
                 android:textSize="15sp" />
 
             <View style="@style/SectionDivider" />
@@ -232,14 +232,14 @@
                     android:layout_width="0dp"
                     android:layout_marginBottom="0dp"
                     android:layout_weight="1"
-                    android:text="🔊 기기 관리" />
+                    android:text="@string/section_devices" />
 
                 <Button
                     android:id="@+id/open_bt_settings"
                     style="?android:attr/borderlessButtonStyle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="블루투스 설정" />
+                    android:text="@string/btn_bt_settings" />
             </LinearLayout>
 
             <TextView
@@ -267,14 +267,14 @@
                     android:layout_width="0dp"
                     android:layout_marginBottom="0dp"
                     android:layout_weight="1"
-                    android:text="📝 기록" />
+                    android:text="@string/section_log" />
 
                 <Button
                     android:id="@+id/clear_log"
                     style="?android:attr/borderlessButtonStyle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="지우기" />
+                    android:text="@string/btn_clear" />
             </LinearLayout>
 
             <TextView

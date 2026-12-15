@@ -31,13 +31,13 @@ final class Prefs {
             return codecType == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC;
         }
 
-        String describe() {
+        String describe(Context context) {
             if (!isLdac()) {
-                return Codec.codecName(codecType);
+                return Codec.codecName(context, codecType);
             }
-            return "LDAC · " + Codec.rateLabel(sampleRate)
-                    + " · " + Codec.bitsLabel(bits)
-                    + " · " + Codec.qualityLabel(quality);
+            return "LDAC · " + Codec.rateLabel(context, sampleRate)
+                    + " · " + Codec.bitsLabel(context, bits)
+                    + " · " + Codec.qualityLabel(context, quality);
         }
     }
 

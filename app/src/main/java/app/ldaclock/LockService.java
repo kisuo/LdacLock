@@ -17,6 +17,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
 import android.graphics.drawable.Icon;
 import android.media.AudioManager;
 import android.os.Handler;
@@ -169,7 +170,7 @@ public class LockService extends Service {
                         cancelPendingRetry(address);
                         if (Devices.isRegistered(LockService.this, address)) {
                             leAudioWatched.add(address);
-                            logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                            logOnce(address, device, getString(R.string.log_le_audio_skip));
                         }
                     } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
                         leAudioWatched.remove(address);
@@ -212,13 +213,7 @@ public class LockService extends Service {
         BluetoothManager manager = getSystemService(BluetoothManager.class);
         adapter = manager == null ? null : manager.getAdapter();
 
-        for (String legacy : LEGACY_CHANNELS) {
-            notificationManager.deleteNotificationChannel(legacy);
-        }
-        NotificationChannel channel = new NotificationChannel(
-                CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW);
-        channel.setShowBadge(false);
-        notificationManager.createNotificationChannel(channel);
+        ensureNotificationChannel();
 
         IntentFilter filter = new IntentFilter(ACTION_CODEC_CONFIG_CHANGED);
         filter.addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED);
@@ -231,7 +226,7 @@ public class LockService extends Service {
             try {
                 adapter.getProfileProxy(this, proxyListener, BluetoothProfile.A2DP);
             } catch (SecurityException e) {
-                prefs.log("블루투스 권한이 없어 중단");
+                prefs.log(getString(R.string.log_no_bt_permission_stop));
             }
             try {
                 adapter.getProfileProxy(this, proxyListener, BluetoothProfile.LE_AUDIO);
@@ -239,6 +234,26 @@ public class LockService extends Service {
                 // Device or OS build without LE Audio support.
             }
         }
+    }
+
+    private void ensureNotificationChannel() {
+        for (String legacy : LEGACY_CHANNELS) {
+            notificationManager.deleteNotificationChannel(legacy);
+        }
+        NotificationChannel channel = new NotificationChannel(
+                CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW);
+        channel.setShowBadge(false);
+        notificationManager.createNotificationChannel(channel);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (notificationManager != null) {
+            ensureNotificationChannel();
+        }
+        lastNotificationKey = null;
+        updateNotification();
     }
 
     private void syncLeAudioStates() {
@@ -253,7 +268,7 @@ public class LockService extends Service {
                     cancelPendingRetry(address);
                     applies.remove(address);
                     leAudioWatched.add(address);
-                    logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                    logOnce(address, device, getString(R.string.log_le_audio_skip));
                 }
             } catch (RuntimeException ignored) {
                 // Ignore invalid address or permission failure.
@@ -334,9 +349,9 @@ public class LockService extends Service {
             if (adapter != null) {
                 try {
                     BluetoothDevice device = adapter.getRemoteDevice(address);
-                    logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                    logOnce(address, device, getString(R.string.log_le_audio_skip));
                 } catch (RuntimeException ignored) {
-                    prefs.log("LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                    prefs.log(getString(R.string.log_le_audio_skip));
                 }
             }
             notifyUiUpdated();
@@ -488,9 +503,9 @@ public class LockService extends Service {
         List<BluetoothDevice> targets = resolveQuickTargets();
         if (targets.isEmpty()) {
             if (!leAudioWatched.isEmpty()) {
-                prefs.log("빠른 전환: LE Audio (LC3) 연결 중에는 블루투스 설정에서 LE 오디오를 꺼 주세요");
+                prefs.log(getString(R.string.log_quick_le_audio_hint));
             } else {
-                prefs.log("빠른 전환: 연결된 등록 기기가 없음");
+                prefs.log(getString(R.string.log_quick_no_device));
             }
             notifyUiUpdated();
             return;
@@ -499,14 +514,15 @@ public class LockService extends Service {
         for (BluetoothDevice device : targets) {
             String address = device.getAddress();
             if (isLeAudioConnected(device)) {
-                prefs.log(Devices.name(device) + ": LE Audio (LC3) 연결 중이라 A2DP 전환 건너뜀");
+                prefs.log(getString(R.string.log_quick_le_audio_skip, Devices.name(device)));
                 continue;
             }
             Prefs.Target oldTarget = prefs.targetFor(address);
             int wantedCodec = codecForQuickAction(action);
 
             if (!Codec.supports(a2dp, device, wantedCodec)) {
-                prefs.log(Devices.name(device) + ": " + Codec.codecName(wantedCodec) + " 미지원");
+                prefs.log(getString(R.string.log_codec_unsupported_short,
+                        Devices.name(device), Codec.codecName(this, wantedCodec)));
                 continue;
             }
 
@@ -562,7 +578,7 @@ public class LockService extends Service {
                 }
             }
         } catch (SecurityException e) {
-            prefs.log("블루투스 권한이 없어 빠른 전환 불가");
+            prefs.log(getString(R.string.log_no_bt_permission_quick));
         }
         return out;
     }
@@ -575,7 +591,7 @@ public class LockService extends Service {
             lastNotificationKey = spec.key;
         } catch (RuntimeException e) {
             // Without foreground status the work below still runs while the process lives.
-            prefs.log("포그라운드 전환 실패: " + e);
+            prefs.log(getString(R.string.log_foreground_failed, e.toString()));
         }
     }
 
@@ -642,7 +658,7 @@ public class LockService extends Service {
             return out;
         }
         if (!hasAnyA2dpActive() && !leAudioWatched.isEmpty()) {
-            out.add(new QuickButton("블루투스 설정", Settings.ACTION_BLUETOOTH_SETTINGS, 4, true));
+            out.add(new QuickButton(getString(R.string.btn_bt_settings), Settings.ACTION_BLUETOOTH_SETTINGS, 4, true));
             return out;
         }
 
@@ -760,12 +776,12 @@ public class LockService extends Service {
                         return new NotificationStatus(device, address, Devices.name(device), "LE Audio (LC3)");
                     }
                     if (a2dp.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) {
-                        String current = Codec.describeCurrent(a2dp, device);
+                        String current = Codec.describeCurrent(this, a2dp, device);
                         return new NotificationStatus(
                                 device,
                                 address,
                                 Devices.name(device),
-                                current != null ? current : prefs.targetFor(address).describe());
+                                current != null ? current : prefs.targetFor(address).describe(this));
                     }
                 } catch (RuntimeException e) {
                     // Fall through to next device.
@@ -783,10 +799,10 @@ public class LockService extends Service {
         for (String address : new ArrayList<>(applies.keySet())) {
             try {
                 BluetoothDevice device = adapter.getRemoteDevice(address);
-                return new NotificationStatus(device, address, Devices.name(device), prefs.targetFor(address).describe());
+                return new NotificationStatus(device, address, Devices.name(device), prefs.targetFor(address).describe(this));
             } catch (RuntimeException e) {
                 return new NotificationStatus(
-                        null, address, getString(R.string.notification_title), prefs.targetFor(address).describe());
+                        null, address, getString(R.string.notification_title), prefs.targetFor(address).describe(this));
             }
         }
         return null;
@@ -807,7 +823,7 @@ public class LockService extends Service {
             device = adapter.getRemoteDevice(address);
             if (isLeAudioConnected(device)) {
                 cancelDiscovery(address);
-                logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                logOnce(address, device, getString(R.string.log_le_audio_skip));
                 updateNotification();
                 return;
             }
@@ -834,7 +850,7 @@ public class LockService extends Service {
         }
 
         Prefs.Target target = prefs.targetFor(address);
-        Codec.Result result = Codec.apply(a2dp, device, target, audioManager);
+        Codec.Result result = Codec.apply(this, a2dp, device, target, audioManager);
         if (result.outcome == Codec.Outcome.UNSUPPORTED
                 && target.isLdac()
                 && ds != null
@@ -853,7 +869,7 @@ public class LockService extends Service {
                 return;
             }
         }
-        logOnce(address, device, result.message());
+        logOnce(address, device, result.message(this));
         updateNotification();
     }
 
@@ -873,16 +889,16 @@ public class LockService extends Service {
 
         updateWatchTimer();
         if (playing) {
-            prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
-                    + ") - 재생 중이므로 노이즈 생략, " + DISCOVERY_WAIT_MS + "ms 후 재확인");
+            prefs.log(getString(R.string.log_discovery_skip_playing,
+                    devName, attemptNo, DISCOVERY_MAX_ATTEMPTS, DISCOVERY_WAIT_MS));
             notifyUiUpdated();
             handler.postDelayed(
                     () -> onDiscoveryWaitDone(address, ds, attemptNo), DISCOVERY_WAIT_MS);
             return;
         }
 
-        prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
-                + ") - 저볼륨 화이트 노이즈 " + DISCOVERY_NOISE_MS + "ms 재생");
+        prefs.log(getString(R.string.log_discovery_play_noise,
+                devName, attemptNo, DISCOVERY_MAX_ATTEMPTS, DISCOVERY_NOISE_MS));
         notifyUiUpdated();
 
         new Thread(() -> {
@@ -893,8 +909,8 @@ public class LockService extends Service {
                     return;
                 }
                 if (!played) {
-                    prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
-                            + ") - 화이트 노이즈 재생 실패");
+                    prefs.log(getString(R.string.log_discovery_noise_failed,
+                            devName, attemptNo, DISCOVERY_MAX_ATTEMPTS));
                     notifyUiUpdated();
                 }
                 handler.postDelayed(
@@ -915,7 +931,7 @@ public class LockService extends Service {
             if (isLeAudioConnected(device)) {
                 ds.active = false;
                 discoveries.remove(address);
-                logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
+                logOnce(address, device, getString(R.string.log_le_audio_skip));
                 updateNotification();
                 return;
             }
@@ -932,8 +948,8 @@ public class LockService extends Service {
         if (Codec.isCodecAvailable(a2dp, device, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC)) {
             ds.active = false;
             discoveries.remove(address);
-            prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
-                    + ") - LDAC 지원 확인됨, 설정 적용");
+            prefs.log(getString(R.string.log_discovery_found,
+                    devName, attemptNo, DISCOVERY_MAX_ATTEMPTS));
             notifyUiUpdated();
             Codec.rearm(address, true);
             lastLogged.remove(address);
@@ -942,23 +958,21 @@ public class LockService extends Service {
             return;
         }
 
-        String current = Codec.describeCurrent(a2dp, device);
-        String currentText = current == null ? "코덱 확인 불가" : current;
-        String supported = Codec.describeSupported(a2dp, device);
-        String supSuffix = supported != null ? ", 지원: " + supported : "";
+        String current = Codec.describeCurrent(this, a2dp, device);
+        String currentText = current == null ? getString(R.string.codec_unavailable) : current;
+        String supported = Codec.describeSupported(this, a2dp, device);
+        String supSuffix = supported != null ? getString(R.string.log_discovery_supported_suffix, supported) : "";
         if (attemptNo < DISCOVERY_MAX_ATTEMPTS) {
-            prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
-                    + ") - " + DISCOVERY_WAIT_MS + "ms 대기 후에도 LDAC 미지원 ("
-                    + currentText + supSuffix + "), 재시도");
+            prefs.log(getString(R.string.log_discovery_retry,
+                    devName, attemptNo, DISCOVERY_MAX_ATTEMPTS, DISCOVERY_WAIT_MS, currentText, supSuffix));
             notifyUiUpdated();
             updateNotification();
             startDiscoveryAttempt(address, device, ds);
         } else {
             ds.active = false;
             ds.exhausted = true;
-            prefs.log(devName + ": LDAC 탐색 (" + DISCOVERY_MAX_ATTEMPTS + "/"
-                    + DISCOVERY_MAX_ATTEMPTS + ") - LDAC 미지원으로 종료 ("
-                    + currentText + supSuffix + ")");
+            prefs.log(getString(R.string.log_discovery_done,
+                    devName, DISCOVERY_MAX_ATTEMPTS, DISCOVERY_MAX_ATTEMPTS, currentText, supSuffix));
             notifyUiUpdated();
             updateNotification();
             // Proceed to apply any non-LDAC target codec discovered during probing.

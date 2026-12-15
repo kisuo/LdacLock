@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LDAC 설정 고정</string>
+    <string name="channel_name">코덱 설정 정보</string>
+    <string name="notification_title">코덱 설정 정보</string>
+
+    <string name="section_connected_device">🎧 연결된 기기 설정</string>
+    <string name="section_behavior">⚙️ 동작 설정</string>
+    <string name="section_devices">🔊 기기 관리</string>
+    <string name="section_log">📝 기록</string>
+
+    <string name="label_target_device">대상 기기</string>
+    <string name="label_codec">코덱</string>
+    <string name="label_sample_rate">샘플링 주파수</string>
+    <string name="label_bits">비트</string>
+    <string name="label_bitrate">비트레이트</string>
+
+    <string name="switch_auto_lock">연결되면 설정한 코덱으로 자동 고정</string>
+    <string name="switch_keep_watching">연결되어 있는 동안 계속 감시 (상단바 알림 + 빠른 전환)</string>
+
+    <string name="btn_apply_now">지금 적용</string>
+    <string name="btn_default">기본값</string>
+    <string name="btn_open_bt_settings">블루투스 설정 열기</string>
+    <string name="btn_bt_settings">블루투스 설정</string>
+    <string name="btn_clear">지우기</string>
+    <string name="btn_settings">설정</string>
+    <string name="btn_register">등록</string>
+    <string name="btn_unregister">해제</string>
+    <string name="btn_save">저장</string>
+    <string name="btn_save_and_apply">저장 및 적용</string>
+    <string name="btn_cancel">취소</string>
+    <string name="btn_restore_default">기본값 복원</string>
+    <string name="btn_le_audio_connected">LE Audio (LC3) 연결 중</string>
+
+    <string name="quality_990">990kbps (음질 우선)</string>
+    <string name="quality_660">660kbps (표준)</string>
+    <string name="quality_330">330kbps (연결 우선)</string>
+    <string name="quality_abr">ABR (자동 가변)</string>
+    <string name="quality_abr_short">ABR</string>
+
+    <string name="codec_unknown_id">코덱#%1$d</string>
+    <string name="rate_default">기본 샘플링</string>
+    <string name="bits_default">기본 비트</string>
+    <string name="codec_unavailable">코덱 확인 불가</string>
+    <string name="bitrate_confirmed">%1$s (비트레이트 확정)</string>
+
+    <string name="log_empty">아직 기록이 없어요.</string>
+    <string name="err_no_bluetooth">이 기기는 블루투스를 지원하지 않아요.</string>
+    <string name="err_no_bt_permission_active">\'근처 기기\' 권한을 허용해야 현재 연결 기기를 확인할 수 있어요.</string>
+    <string name="err_no_bt_permission_list">\'근처 기기\' 권한을 허용해야 기기 목록을 볼 수 있어요.</string>
+    <string name="err_bt_off">블루투스가 꺼져 있어요.</string>
+    <string name="empty_no_connected_registered">연결된 등록 기기가 없어요.\n기기를 연결하거나 아래 목록의 \'설정\' 버튼으로 미리 설정할 수 있어요.</string>
+    <string name="empty_connected_unregistered">연결된 기기가 아직 등록되지 않았어요.\n아래 기기 목록에서 \'등록\'을 누르면 여기에서 바로 설정할 수 있어요.</string>
+    <string name="le_audio_banner_text">현재 LE Audio (LC3)로 연결되어 있어요. LC3 연결 중에는 A2DP 설정을 적용하지 않으며, LDAC 전환은 시스템 블루투스 설정에서 LE 오디오를 꺼 주세요.</string>
+    <string name="le_audio_dialog_note">현재 LE Audio (LC3) 연결 중 — 저장된 설정은 A2DP(LDAC 등) 전환 후 적용돼요.</string>
+
+    <string name="status_current">현재: %1$s</string>
+    <string name="status_supported">지원 코덱: %1$s</string>
+    <string name="hint_no_paired_audio">페어링된 오디오 기기가 없어요.</string>
+    <string name="hint_per_device">등록한 기기마다 코덱 설정을 다르게 지정할 수 있어요. (기본값: LDAC · 96kHz · 32bit · 990kbps)</string>
+
+    <string name="row_connected_le_registered">연결됨 · LE Audio (LC3)</string>
+    <string name="row_connected_le_unregistered">연결됨 (LE Audio) · 등록 필요</string>
+    <string name="row_connected_a2dp_registered">연결됨 · %1$s</string>
+    <string name="row_connected_unregistered">연결됨 · 등록 필요</string>
+    <string name="row_disconnected_registered">등록됨 · 연결 안 됨</string>
+    <string name="row_disconnected_unregistered">연결 안 됨</string>
+    <string name="scope_custom">개별</string>
+    <string name="scope_default">기본</string>
+    <string name="row_target">목표(%1$s): %2$s</string>
+    <string name="dialog_device_title">%1$s 설정</string>
+
+    <string name="toast_le_audio_apply_blocked">LE Audio (LC3) 연결 중에는 블루투스 설정에서 LE 오디오를 끈 뒤 적용할 수 있어요.</string>
+    <string name="toast_bt_settings_failed">블루투스 설정을 열지 못했어요.</string>
+    <string name="toast_no_cdm">이 기기는 기기 등록(컴패니언)을 지원하지 않아요.</string>
+    <string name="toast_register_dialog_failed">등록 창을 열지 못했어요.</string>
+    <string name="toast_register_failed">등록 실패: %1$s</string>
+    <string name="toast_unregister_failed">해제 실패: %1$s</string>
+    <string name="toast_a2dp_not_ready">블루투스 오디오에 아직 연결하지 못했어요.</string>
+    <string name="toast_skipped_le_audio">LE Audio (LC3) 연결 중이라 A2DP 설정을 건너뛰었어요.</string>
+    <string name="toast_no_connected_registered">연결된 등록 기기가 없어요.</string>
+
+    <string name="log_device_registered">%1$s: 기기 등록됨</string>
+    <string name="log_device_saved">%1$s: 개별 설정 저장 (%2$s)</string>
+    <string name="log_device_restored_default">%1$s: 기본값(LDAC · 96kHz · 32bit · 990kbps)으로 복원</string>
+    <string name="log_service_start_failed">서비스 시작 실패: %1$s</string>
+    <string name="log_watch_start_failed">감시 시작 실패: %1$s</string>
+    <string name="log_foreground_failed">포그라운드 전환 실패: %1$s</string>
+    <string name="log_no_bt_permission_stop">블루투스 권한이 없어 중단</string>
+    <string name="log_no_bt_permission_quick">블루투스 권한이 없어 빠른 전환 불가</string>
+    <string name="log_le_audio_skip">LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀</string>
+    <string name="log_quick_le_audio_hint">빠른 전환: LE Audio (LC3) 연결 중에는 블루투스 설정에서 LE 오디오를 꺼 주세요</string>
+    <string name="log_quick_no_device">빠른 전환: 연결된 등록 기기가 없음</string>
+    <string name="log_quick_le_audio_skip">%1$s: LE Audio (LC3) 연결 중이라 A2DP 전환 건너뜀</string>
+    <string name="log_codec_unsupported_short">%1$s: %2$s 미지원</string>
+    <string name="log_codec_unsupported_current">%1$s 미지원 (현재 %2$s)</string>
+
+    <string name="log_discovery_skip_playing">%1$s: LDAC 탐색 (%2$d/%3$d) - 재생 중이므로 노이즈 생략, %4$dms 후 재확인</string>
+    <string name="log_discovery_play_noise">%1$s: LDAC 탐색 (%2$d/%3$d) - 저볼륨 화이트 노이즈 %4$dms 재생</string>
+    <string name="log_discovery_noise_failed">%1$s: LDAC 탐색 (%2$d/%3$d) - 화이트 노이즈 재생 실패</string>
+    <string name="log_discovery_found">%1$s: LDAC 탐색 (%2$d/%3$d) - LDAC 지원 확인됨, 설정 적용</string>
+    <string name="log_discovery_supported_suffix">, 지원: %1$s</string>
+    <string name="log_discovery_retry">%1$s: LDAC 탐색 (%2$d/%3$d) - %4$dms 대기 후에도 LDAC 미지원 (%5$s%6$s), 재시도</string>
+    <string name="log_discovery_done">%1$s: LDAC 탐색 (%2$d/%3$d) - LDAC 미지원으로 종료 (%4$s%5$s)</string>
+
+    <string name="outcome_applied">설정 적용 → %1$s</string>
+    <string name="outcome_already">목표 설정 유지 중 (%1$s)</string>
+    <string name="outcome_detour">샘플링 변경을 위해 %1$s로 잠깐 전환</string>
+    <string name="outcome_waiting">변경 반영 대기 중</string>
+    <string name="outcome_playing">음악 재생이 멈추면 샘플링 변경</string>
+    <string name="outcome_rate_stuck">샘플링은 기기가 바꿔 주지 않음 (현재 %1$s)</string>
+    <string name="outcome_not_ready">코덱 정보가 아직 없음</string>
+    <string name="outcome_no_permission">기기 등록이 필요함</string>
+    <string name="outcome_gave_up">설정이 계속 되돌아가서 중단 (현재 %1$s)</string>
+    <string name="outcome_error">오류: %1$s</string>
+</resources>

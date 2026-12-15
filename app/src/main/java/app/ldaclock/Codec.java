@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
 import android.bluetooth.BluetoothDevice;
+import android.content.Context;
 import android.media.AudioManager;
 import android.os.SystemClock;
 
@@ -66,30 +67,30 @@ final class Codec {
             this.detail = detail;
         }
 
-        String message() {
+        String message(Context context) {
             switch (outcome) {
                 case APPLIED:
-                    return "설정 적용 → " + detail;
+                    return context.getString(R.string.outcome_applied, detail);
                 case ALREADY:
-                    return "목표 설정 유지 중 (" + detail + ")";
+                    return context.getString(R.string.outcome_already, detail);
                 case DETOUR:
-                    return "샘플링 변경을 위해 " + detail + "로 잠깐 전환";
+                    return context.getString(R.string.outcome_detour, detail);
                 case WAITING:
-                    return "변경 반영 대기 중";
+                    return context.getString(R.string.outcome_waiting);
                 case PLAYING:
-                    return "음악 재생이 멈추면 샘플링 변경";
+                    return context.getString(R.string.outcome_playing);
                 case RATE_STUCK:
-                    return "샘플링은 기기가 바꿔 주지 않음 (현재 " + detail + ")";
+                    return context.getString(R.string.outcome_rate_stuck, detail);
                 case UNSUPPORTED:
                     return detail;
                 case NOT_READY:
-                    return "코덱 정보가 아직 없음";
+                    return context.getString(R.string.outcome_not_ready);
                 case NO_PERMISSION:
-                    return "기기 등록이 필요함";
+                    return context.getString(R.string.outcome_no_permission);
                 case GAVE_UP:
-                    return "설정이 계속 되돌아가서 중단 (현재 " + detail + ")";
+                    return context.getString(R.string.outcome_gave_up, detail);
                 default:
-                    return "오류: " + detail;
+                    return context.getString(R.string.outcome_error, detail);
             }
         }
     }
@@ -238,7 +239,7 @@ final class Codec {
     }
 
     /** Lists selectable codecs supported by both phone and headset, or null if unavailable. */
-    static String describeSupported(BluetoothA2dp a2dp, BluetoothDevice device) {
+    static String describeSupported(Context context, BluetoothA2dp a2dp, BluetoothDevice device) {
         try {
             BluetoothCodecStatus status = status(a2dp, device);
             if (status == null) {
@@ -254,7 +255,7 @@ final class Codec {
             };
             for (int type : order) {
                 if (selectable(status, type) != null) {
-                    names.add(codecName(type));
+                    names.add(codecName(context, type));
                 }
             }
             if (names.isEmpty()) {
@@ -284,8 +285,8 @@ final class Codec {
      * One step toward the device's target codec configuration.
      * Switches codec when supported, and pins LDAC rate/bits/quality when target is LDAC.
      */
-    static Result apply(BluetoothA2dp a2dp, BluetoothDevice device, Prefs.Target target,
-            AudioManager audioManager) {
+    static Result apply(Context context, BluetoothA2dp a2dp, BluetoothDevice device,
+            Prefs.Target target, AudioManager audioManager) {
         Session s = session(device.getAddress());
         long now = SystemClock.elapsedRealtime();
         try {
@@ -296,9 +297,9 @@ final class Codec {
             }
 
             if (!target.isLdac()) {
-                return applyNonLdac(a2dp, device, status, current, target, s, now);
+                return applyNonLdac(context, a2dp, device, status, current, target, s, now);
             }
-            return applyLdac(a2dp, device, status, current, target, audioManager, s, now);
+            return applyLdac(context, a2dp, device, status, current, target, audioManager, s, now);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             if (cause instanceof SecurityException) {
@@ -312,24 +313,26 @@ final class Codec {
         }
     }
 
-    private static Result applyNonLdac(BluetoothA2dp a2dp, BluetoothDevice device,
+    private static Result applyNonLdac(Context context, BluetoothA2dp a2dp, BluetoothDevice device,
             BluetoothCodecStatus status, BluetoothCodecConfig current,
             Prefs.Target target, Session s, long now) throws ReflectiveOperationException {
         s.detouring = false;
         if (current.getCodecType() == target.codecType) {
             s.returnUntil = 0;
-            return new Result(Outcome.ALREADY, describe(current, 0));
+            return new Result(Outcome.ALREADY, describe(context, current, 0));
         }
         if (now < s.returnUntil) {
             return new Result(Outcome.WAITING, "");
         }
         BluetoothCodecConfig cap = selectable(status, target.codecType);
         if (cap == null) {
-            return new Result(Outcome.UNSUPPORTED,
-                    codecName(target.codecType) + " 미지원 (현재 " + describe(current, s.lastQuality) + ")");
+            return new Result(Outcome.UNSUPPORTED, context.getString(
+                    R.string.log_codec_unsupported_current,
+                    codecName(context, target.codecType),
+                    describe(context, current, s.lastQuality)));
         }
         if (s.applies >= MAX_APPLIES) {
-            return new Result(Outcome.GAVE_UP, describe(current, s.lastQuality));
+            return new Result(Outcome.GAVE_UP, describe(context, current, s.lastQuality));
         }
         BluetoothCodecConfig req = new BluetoothCodecConfig.Builder()
                 .setCodecType(target.codecType)
@@ -341,10 +344,10 @@ final class Codec {
         s.lastQuality = 0;
         s.needsQualityApply = false;
         s.ldacLandedAt = 0;
-        return new Result(Outcome.APPLIED, codecName(target.codecType));
+        return new Result(Outcome.APPLIED, codecName(context, target.codecType));
     }
 
-    private static Result applyLdac(BluetoothA2dp a2dp, BluetoothDevice device,
+    private static Result applyLdac(Context context, BluetoothA2dp a2dp, BluetoothDevice device,
             BluetoothCodecStatus status, BluetoothCodecConfig current,
             Prefs.Target target, AudioManager audioManager, Session s, long now)
             throws ReflectiveOperationException {
@@ -362,12 +365,14 @@ final class Codec {
                     return new Result(Outcome.WAITING, "");
                 }
                 s.detouring = false;
-                return new Result(Outcome.UNSUPPORTED,
-                        "LDAC 미지원 (현재 " + describe(current, 0) + ")");
+                return new Result(Outcome.UNSUPPORTED, context.getString(
+                        R.string.log_codec_unsupported_current,
+                        "LDAC",
+                        describe(context, current, 0)));
             }
             if (s.applies >= MAX_APPLIES) {
                 s.detouring = false;
-                return new Result(Outcome.GAVE_UP, describe(current, 0));
+                return new Result(Outcome.GAVE_UP, describe(context, current, 0));
             }
             // Switch directly to LDAC with the target rate, bits, and quality.
             // Samsung's Bluetooth stack often resets LDAC bitrate (codecSpecific1) to ABR during
@@ -384,7 +389,7 @@ final class Codec {
             s.lastQuality = 0;
             s.needsQualityApply = true;
             s.ldacLandedAt = 0;
-            return new Result(Outcome.APPLIED, describe(req, 0));
+            return new Result(Outcome.APPLIED, describe(context, req, 0));
         }
 
         if (detourLive && s.returnUntil == 0) {
@@ -413,10 +418,10 @@ final class Codec {
                 && effectiveQuality(current, s) == quality;
         if (same) {
             return new Result(rateStuck ? Outcome.RATE_STUCK : Outcome.ALREADY,
-                    describe(current, s.lastQuality));
+                    describe(context, current, s.lastQuality));
         }
         if (s.applies >= MAX_APPLIES) {
-            return new Result(Outcome.GAVE_UP, describe(current, s.lastQuality));
+            return new Result(Outcome.GAVE_UP, describe(context, current, s.lastQuality));
         }
 
         if (rateDiffers) {
@@ -445,7 +450,7 @@ final class Codec {
                 s.lastQuality = 0;
                 s.needsQualityApply = false;
                 s.ldacLandedAt = 0;
-                return new Result(Outcome.DETOUR, codecName(other));
+                return new Result(Outcome.DETOUR, codecName(context, other));
             }
             // No other codec to step onto: ask directly and accept what the stack does.
         }
@@ -467,8 +472,9 @@ final class Codec {
         s.lastQuality = quality;
         s.needsQualityApply = false;
         s.ldacLandedAt = 0;
-        String desc = describe(req, 0);
-        return new Result(Outcome.APPLIED, confirmingQuality ? desc + " (비트레이트 확정)" : desc);
+        String desc = describe(context, req, 0);
+        return new Result(Outcome.APPLIED,
+                confirmingQuality ? context.getString(R.string.bitrate_confirmed, desc) : desc);
     }
 
     private static BluetoothCodecConfig ldacConfig(int rate, int bits, int channel, int quality) {
@@ -503,11 +509,11 @@ final class Codec {
     }
 
     /** Human-readable current codec for the device list, or null if it cannot be read. */
-    static String describeCurrent(BluetoothA2dp a2dp, BluetoothDevice device) {
+    static String describeCurrent(Context context, BluetoothA2dp a2dp, BluetoothDevice device) {
         try {
             BluetoothCodecStatus status = status(a2dp, device);
             BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
-            return current == null ? null : describe(current, session(device.getAddress()).lastQuality);
+            return current == null ? null : describe(context, current, session(device.getAddress()).lastQuality);
         } catch (ReflectiveOperationException | RuntimeException e) {
             return null;
         }
@@ -531,18 +537,18 @@ final class Codec {
     }
 
     /** @param knownQuality quality to show when the config itself reports 0, or 0 if unknown */
-    static String describe(BluetoothCodecConfig c, int knownQuality) {
-        StringBuilder sb = new StringBuilder(codecName(c.getCodecType()));
-        sb.append(" · ").append(rateLabel(c.getSampleRate()));
-        sb.append(" · ").append(bitsLabel(c.getBitsPerSample()));
+    static String describe(Context context, BluetoothCodecConfig c, int knownQuality) {
+        StringBuilder sb = new StringBuilder(codecName(context, c.getCodecType()));
+        sb.append(" · ").append(rateLabel(context, c.getSampleRate()));
+        sb.append(" · ").append(bitsLabel(context, c.getBitsPerSample()));
         if (c.getCodecType() == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
             long quality = c.getCodecSpecific1() != 0 ? c.getCodecSpecific1() : knownQuality;
-            sb.append(" · ").append(qualityLabel(quality));
+            sb.append(" · ").append(qualityLabel(context, quality));
         }
         return sb.toString();
     }
 
-    static String codecName(int type) {
+    static String codecName(Context context, int type) {
         switch (type) {
             case BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC:
                 return "SBC";
@@ -555,11 +561,11 @@ final class Codec {
             case BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC:
                 return "LDAC";
             default:
-                return "코덱#" + type;
+                return context.getString(R.string.codec_unknown_id, type);
         }
     }
 
-    static String rateLabel(int rate) {
+    static String rateLabel(Context context, int rate) {
         switch (rate) {
             case BluetoothCodecConfig.SAMPLE_RATE_44100:
                 return "44.1kHz";
@@ -574,11 +580,11 @@ final class Codec {
             case BluetoothCodecConfig.SAMPLE_RATE_192000:
                 return "192kHz";
             default:
-                return "기본 샘플링";
+                return context.getString(R.string.rate_default);
         }
     }
 
-    static String bitsLabel(int bits) {
+    static String bitsLabel(Context context, int bits) {
         switch (bits) {
             case BluetoothCodecConfig.BITS_PER_SAMPLE_16:
                 return "16bit";
@@ -587,11 +593,11 @@ final class Codec {
             case BluetoothCodecConfig.BITS_PER_SAMPLE_32:
                 return "32bit";
             default:
-                return "기본 비트";
+                return context.getString(R.string.bits_default);
         }
     }
 
-    static String qualityLabel(long quality) {
+    static String qualityLabel(Context context, long quality) {
         if (quality == Q_990) {
             return "990kbps";
         } else if (quality == Q_660) {
@@ -599,6 +605,6 @@ final class Codec {
         } else if (quality == Q_330) {
             return "330kbps";
         }
-        return "ABR(가변)";
+        return context.getString(R.string.quality_abr_short);
     }
 }
