@@ -108,7 +108,6 @@
     <string name="outcome_already">Keeping target (%1$s)</string>
     <string name="outcome_detour">Switching briefly to %1$s to change sample rate</string>
     <string name="outcome_waiting">Waiting for change to take effect</string>
-    <string name="outcome_playing">Will change sample rate once playback pauses</string>
     <string name="outcome_rate_stuck">Device kept its sample rate (current %1$s)</string>
     <string name="outcome_not_ready">Codec status not ready yet</string>
     <string name="outcome_no_permission">Device registration required</string>

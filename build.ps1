@@ -10,8 +10,8 @@ $ErrorActionPreference = 'Stop'
 $package = 'app.ldaclock'
 $minSdk = 33
 $targetSdk = 36
-$versionCode = 4
-$versionName = '1.0.3'
+$versionCode = 5
+$versionName = '1.0.4'
 
 if (-not $env:JAVA_HOME) { throw 'JAVA_HOME is not set' }
 if (-not $env:ANDROID_HOME) { throw 'ANDROID_HOME is not set' }

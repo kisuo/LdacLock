@@ -5,7 +5,6 @@ import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
 import android.bluetooth.BluetoothDevice;
 import android.content.Context;
-import android.media.AudioManager;
 import android.os.SystemClock;
 
 import java.lang.reflect.InvocationTargetException;
@@ -51,20 +50,26 @@ final class Codec {
     /** How long a codec switch may take before issuing another request. */
     private static final long RETURN_SETTLE_MS = 3000;
     /** Brief settle delay after entering LDAC before sending the LDAC bitrate confirmation. */
-    private static final long QUALITY_SETTLE_AFTER_SWITCH_MS = 600;
-    private static final long QUIET_BEFORE_SWITCH_MS = 2000;
+    private static final long QUALITY_SETTLE_AFTER_SWITCH_MS = 450;
 
     enum Outcome {
-        APPLIED, ALREADY, DETOUR, WAITING, PLAYING, RATE_STUCK, UNSUPPORTED, NOT_READY, NO_PERMISSION, GAVE_UP, ERROR
+        APPLIED, ALREADY, DETOUR, WAITING, RATE_STUCK, UNSUPPORTED, NOT_READY, NO_PERMISSION, GAVE_UP, ERROR
     }
 
     static final class Result {
         final Outcome outcome;
         final String detail;
+        /** Optional exact retry delay in ms (0 = caller default). */
+        final long retryDelayMs;
 
         Result(Outcome outcome, String detail) {
+            this(outcome, detail, 0);
+        }
+
+        Result(Outcome outcome, String detail, long retryDelayMs) {
             this.outcome = outcome;
             this.detail = detail;
+            this.retryDelayMs = retryDelayMs;
         }
 
         String message(Context context) {
@@ -77,8 +82,6 @@ final class Codec {
                     return context.getString(R.string.outcome_detour, detail);
                 case WAITING:
                     return context.getString(R.string.outcome_waiting);
-                case PLAYING:
-                    return context.getString(R.string.outcome_playing);
                 case RATE_STUCK:
                     return context.getString(R.string.outcome_rate_stuck, detail);
                 case UNSUPPORTED:
@@ -105,7 +108,6 @@ final class Codec {
         boolean detouring;
         long detourAt;
         long returnUntil;
-        long quietSince = -1;
     }
 
     private static final Map<String, Session> SESSIONS = new HashMap<>();
@@ -131,6 +133,10 @@ final class Codec {
      * Allow a fresh round of attempts. When {@code cancelDetour} is true (e.g. an explicit
      * target change by the user), any in-flight detour or settle wait is cleared immediately.
      */
+    /**
+     * Allow a fresh round of attempts. When {@code cancelDetour} is true (e.g. an explicit
+     * target change by the user), any in-flight detour or settle wait is cleared immediately.
+     */
     static void rearm(String address, boolean cancelDetour) {
         Session s = session(address);
         if (s.detouring && !cancelDetour) {
@@ -141,10 +147,6 @@ final class Codec {
         s.detouring = false;
         s.returnUntil = 0;
         s.ldacLandedAt = 0;
-    }
-
-    static void playbackStarted(String address) {
-        session(address).quietSince = -1;
     }
 
     /** True until the requested switch back to LDAC is observed or times out. */
@@ -286,7 +288,7 @@ final class Codec {
      * Switches codec when supported, and pins LDAC rate/bits/quality when target is LDAC.
      */
     static Result apply(Context context, BluetoothA2dp a2dp, BluetoothDevice device,
-            Prefs.Target target, AudioManager audioManager) {
+            Prefs.Target target) {
         Session s = session(device.getAddress());
         long now = SystemClock.elapsedRealtime();
         try {
@@ -299,7 +301,7 @@ final class Codec {
             if (!target.isLdac()) {
                 return applyNonLdac(context, a2dp, device, status, current, target, s, now);
             }
-            return applyLdac(context, a2dp, device, status, current, target, audioManager, s, now);
+            return applyLdac(context, a2dp, device, status, current, target, s, now);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             if (cause instanceof SecurityException) {
@@ -349,7 +351,7 @@ final class Codec {
 
     private static Result applyLdac(Context context, BluetoothA2dp a2dp, BluetoothDevice device,
             BluetoothCodecStatus status, BluetoothCodecConfig current,
-            Prefs.Target target, AudioManager audioManager, Session s, long now)
+            Prefs.Target target, Session s, long now)
             throws ReflectiveOperationException {
         BluetoothCodecConfig ldac = selectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC);
         int quality = target.quality;
@@ -425,17 +427,6 @@ final class Codec {
         }
 
         if (rateDiffers) {
-            // Music can already be playing on the phone before A2DP reports it.
-            if (a2dp.isA2dpPlaying(device) || audioManager.isMusicActive()) {
-                s.quietSince = -1;
-                return new Result(Outcome.PLAYING, "");
-            }
-            if (s.quietSince < 0) {
-                s.quietSince = now;
-            }
-            if (now - s.quietSince < QUIET_BEFORE_SWITCH_MS) {
-                return new Result(Outcome.WAITING, "");
-            }
             int other = detourCodec(status);
             if (other >= 0) {
                 // First half of the detour; the way back sets every value at once.
@@ -460,8 +451,9 @@ final class Codec {
             if (s.ldacLandedAt == 0) {
                 s.ldacLandedAt = now;
             }
-            if (now - s.ldacLandedAt < QUALITY_SETTLE_AFTER_SWITCH_MS) {
-                return new Result(Outcome.WAITING, "");
+            long landedElapsed = now - s.ldacLandedAt;
+            if (landedElapsed < QUALITY_SETTLE_AFTER_SWITCH_MS) {
+                return new Result(Outcome.WAITING, "", (QUALITY_SETTLE_AFTER_SWITCH_MS - landedElapsed) + 50L);
             }
         }
 

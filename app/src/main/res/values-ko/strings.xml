@@ -107,7 +107,6 @@
     <string name="outcome_already">목표 설정 유지 중 (%1$s)</string>
     <string name="outcome_detour">샘플링 변경을 위해 %1$s로 잠깐 전환</string>
     <string name="outcome_waiting">변경 반영 대기 중</string>
-    <string name="outcome_playing">음악 재생이 멈추면 샘플링 변경</string>
     <string name="outcome_rate_stuck">샘플링은 기기가 바꿔 주지 않음 (현재 %1$s)</string>
     <string name="outcome_not_ready">코덱 정보가 아직 없음</string>
     <string name="outcome_no_permission">기기 등록이 필요함</string>

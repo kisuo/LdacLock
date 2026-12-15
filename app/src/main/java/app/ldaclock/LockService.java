@@ -74,7 +74,6 @@ public class LockService extends Service {
     private static final long CODEC_CHANGE_DEBOUNCE_MS = 700;
     private static final long DETOUR_RETURN_DELAY_MS = 200;
     private static final long WAITING_RETRY_MS = 1000;
-    private static final long PLAYING_RETRY_MS = 3000;
     private static final long WATCH_MS = 45000;
     /** Right after connecting the phone is still negotiating; acting earlier wastes a change. */
     private static final long SETTLE_AFTER_CONNECT_MS = 1400;
@@ -181,17 +180,6 @@ public class LockService extends Service {
                 return;
             }
 
-            if (BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED.equals(action)) {
-                int playState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1);
-                if (device != null && applies.containsKey(device.getAddress())) {
-                    if (playState == BluetoothA2dp.STATE_PLAYING) {
-                        Codec.playbackStarted(device.getAddress());
-                    } else if (playState == BluetoothA2dp.STATE_NOT_PLAYING) {
-                        scheduleSingleRetry(device.getAddress(), 300);
-                    }
-                }
-                return;
-            }
             for (String address : new ArrayList<>(applies.keySet())) {
                 if (device == null || address.equals(device.getAddress())) {
                     // Mid-detour the device is off LDAC, so finish the way back quickly.
@@ -216,7 +204,6 @@ public class LockService extends Service {
         ensureNotificationChannel();
 
         IntentFilter filter = new IntentFilter(ACTION_CODEC_CONFIG_CHANGED);
-        filter.addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED);
         filter.addAction(BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED);
         filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         registerReceiver(a2dpReceiver, filter, Context.RECEIVER_EXPORTED);
@@ -850,7 +837,7 @@ public class LockService extends Service {
         }
 
         Prefs.Target target = prefs.targetFor(address);
-        Codec.Result result = Codec.apply(this, a2dp, device, target, audioManager);
+        Codec.Result result = Codec.apply(this, a2dp, device, target);
         if (result.outcome == Codec.Outcome.UNSUPPORTED
                 && target.isLdac()
                 && ds != null
@@ -859,12 +846,11 @@ public class LockService extends Service {
             return;
         }
 
-        if (result.outcome == Codec.Outcome.PLAYING) {
-            scheduleSingleRetry(address, PLAYING_RETRY_MS);
-        } else if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.DETOUR
+        if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.DETOUR
                 || (result.outcome == Codec.Outcome.APPLIED
                         && (Codec.isDetouring(address) || Codec.needsQualityConfirm(address)))) {
-            scheduleSingleRetry(address, WAITING_RETRY_MS);
+            long delay = result.retryDelayMs > 0 ? result.retryDelayMs : WAITING_RETRY_MS;
+            scheduleSingleRetry(address, delay);
             if (result.outcome == Codec.Outcome.WAITING) {
                 return;
             }
