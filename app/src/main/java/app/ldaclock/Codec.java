@@ -48,11 +48,11 @@ final class Codec {
     /** How long a full detour (off LDAC and back) may take before it is abandoned. */
     private static final long DETOUR_TIMEOUT_MS = 15000;
     /** How long leaving LDAC for a detour codec may take before trying the next fallback codec. */
-    private static final long DETOUR_LEAVE_TIMEOUT_MS = 1500;
-    /** Minimum time to stay on the detour codec so AVDTP CLOSE + SETCONFIG finishes before returning. */
-    private static final long DETOUR_MIN_DWELL_MS = 650;
-    /** Delay after requesting a detour codec so AVDTP close/setconfig and AudioHAL settle cleanly. */
-    private static final long DETOUR_CHECK_DELAY_MS = 700;
+    private static final long DETOUR_LEAVE_TIMEOUT_MS = 2000;
+    /** Minimum time to stay on the detour codec so slow SUSPEND+CLOSE+SETCONFIG+OPEN finishes without ABORT. */
+    private static final long DETOUR_MIN_DWELL_MS = 1200;
+    /** Delay after requesting a detour codec so AVDTP close/setconfig/open and AudioHAL settle cleanly. */
+    private static final long DETOUR_CHECK_DELAY_MS = 1250;
     /** Check-back delay after requesting the return to LDAC before bitrate confirmation settles. */
     private static final long RETURN_CHECK_DELAY_MS = 500;
     /** How long a codec switch may take before issuing another request. */

@@ -74,7 +74,7 @@ public class LockService extends Service {
     private static final int NOTIFICATION_ID = 1;
     private static final long[] ATTEMPT_DELAYS_MS = {1500, 4000, 8000, 15000, 30000};
     private static final long CODEC_CHANGE_DEBOUNCE_MS = 700;
-    private static final long DETOUR_RETURN_DELAY_MS = 600;
+    private static final long DETOUR_RETURN_DELAY_MS = 1250;
     private static final long WAITING_RETRY_MS = 1000;
     private static final long WATCH_MS = 45000;
     /** Right after connecting the phone is still negotiating; acting earlier wastes a change. */

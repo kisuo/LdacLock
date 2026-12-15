@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
     /** Boolean launch extra: apply to connected devices as soon as the app opens. */
     private static final String EXTRA_APPLY = "apply";
     /** Short hold window after clicking Apply so detour/settle doesn't flicker top spinners. */
-    private static final long APPLY_HOLD_MS = 4500L;
+    private static final long APPLY_HOLD_MS = 5500L;
 
     private static final String[] CODEC_LABELS = {"LDAC", "AAC", "aptX", "SBC"};
     private static final int[] CODEC_VALUES = {
