@@ -20,7 +20,6 @@
     <string name="switch_keep_watching">Keep watching while connected (notification + quick switch)</string>
 
     <string name="btn_apply_now">Apply now</string>
-    <string name="btn_default">Default</string>
     <string name="btn_open_bt_settings">Open Bluetooth settings</string>
     <string name="btn_bt_settings">Bluetooth settings</string>
     <string name="btn_clear">Clear</string>
@@ -31,7 +30,6 @@
     <string name="btn_save_and_apply">Save &amp; Apply</string>
     <string name="btn_cancel">Cancel</string>
     <string name="btn_restore_default">Restore default</string>
-    <string name="btn_le_audio_connected">Connected via LE Audio (LC3)</string>
 
     <string name="quality_990">990kbps (Audio quality)</string>
     <string name="quality_660">660kbps (Standard)</string>
@@ -52,7 +50,7 @@
     <string name="err_bt_off">Bluetooth is turned off.</string>
     <string name="empty_no_connected_registered">No registered device connected.\nConnect a device or tap Settings below to configure in advance.</string>
     <string name="empty_connected_unregistered">Connected device is not registered yet.\nTap Register below to configure it here.</string>
-    <string name="le_audio_banner_text">Connected via LE Audio (LC3). A2DP settings are skipped while on LC3. Turn off LE Audio in system Bluetooth settings to switch to LDAC.</string>
+    <string name="le_audio_banner_text">Connected via LE Audio (LC3). A2DP settings cannot be edited here while on LC3. Pre-configure under Devices → Settings below, or turn off LE Audio in Bluetooth settings.</string>
     <string name="le_audio_dialog_note">Connected via LE Audio (LC3) — saved settings will apply after switching to A2DP (LDAC, etc.).</string>
 
     <string name="status_current">Current: %1$s</string>
@@ -95,6 +93,7 @@
     <string name="log_quick_le_audio_skip">%1$s: Skipped A2DP switch while on LE Audio (LC3)</string>
     <string name="log_codec_unsupported_short">%1$s: %2$s not supported</string>
     <string name="log_codec_unsupported_current">%1$s not supported (current %2$s)</string>
+    <string name="log_detour_deferred_playing">Deferred sample rate change (active app did not pause; will apply once stopped)</string>
 
     <string name="log_discovery_skip_playing">%1$s: LDAC probe (%2$d/%3$d) - skipped noise while playing, rechecking in %4$dms</string>
     <string name="log_discovery_play_noise">%1$s: LDAC probe (%2$d/%3$d) - playing low-volume white noise for %4$dms</string>

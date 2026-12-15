@@ -19,6 +19,8 @@ import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
 import android.graphics.drawable.Icon;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.IBinder;
@@ -72,7 +74,7 @@ public class LockService extends Service {
     private static final int NOTIFICATION_ID = 1;
     private static final long[] ATTEMPT_DELAYS_MS = {1500, 4000, 8000, 15000, 30000};
     private static final long CODEC_CHANGE_DEBOUNCE_MS = 700;
-    private static final long DETOUR_RETURN_DELAY_MS = 200;
+    private static final long DETOUR_RETURN_DELAY_MS = 600;
     private static final long WAITING_RETRY_MS = 1000;
     private static final long WATCH_MS = 45000;
     /** Right after connecting the phone is still negotiating; acting earlier wastes a change. */
@@ -81,6 +83,14 @@ public class LockService extends Service {
     private static final int DISCOVERY_MAX_ATTEMPTS = 2;
     private static final long DISCOVERY_NOISE_MS = 500;
     private static final long DISCOVERY_WAIT_MS = 500;
+
+    /** Transient audio focus timings used to pause playback cleanly during an LDAC sample-rate detour. */
+    private static final long DETOUR_PAUSE_INITIAL_MS = 350;
+    private static final long DETOUR_PAUSE_POLL_MS = 200;
+    private static final long DETOUR_PAUSE_MAX_WAIT_MS = 1200;
+    private static final long DETOUR_DEFERRED_POLL_MS = 2000;
+    private static final long DETOUR_RESUME_DELAY_MS = 400;
+    private static final long DETOUR_FOCUS_TIMEOUT_MS = 8000;
 
     private static final class DiscoveryState {
         boolean active;
@@ -96,12 +106,21 @@ public class LockService extends Service {
     private final Set<String> leAudioWatched = new HashSet<>();
     private final Map<String, String> lastLogged = new HashMap<>();
     private final Map<String, DiscoveryState> discoveries = new HashMap<>();
+    private final Set<String> connectProbePending = new HashSet<>();
+    /** Devices whose sample-rate detour was deferred because a playing app ignored audio focus loss. */
+    private final Set<String> detourDeferredAddresses = new HashSet<>();
+    private final Map<String, Object> retryTokens = new HashMap<>();
     private final Map<String, Runnable> pendingRetries = new HashMap<>();
+    private final Runnable updateNotificationRunnable = this::updateNotification;
+    private final Runnable releaseDetourFocusRunnable = this::releaseDetourAudioFocus;
     private final Runnable stopRunnable = this::stopSelf;
 
     private Prefs prefs;
     private NotificationManager notificationManager;
     private AudioManager audioManager;
+    private AudioFocusRequest detourFocusRequest;
+    private String detourFocusAddress;
+    private long detourFocusRequestedAt;
     private BluetoothAdapter adapter;
     private BluetoothA2dp a2dp;
     private BluetoothLeAudio leAudio;
@@ -150,6 +169,10 @@ public class LockService extends Service {
                 int btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
                 if (btState == BluetoothAdapter.STATE_OFF || btState == BluetoothAdapter.STATE_TURNING_OFF) {
                     cancelAllDiscoveries();
+                    cancelAllRetries();
+                    releaseDetourAudioFocus();
+                    detourDeferredAddresses.clear();
+                    connectProbePending.clear();
                     applies.clear();
                     leAudioWatched.clear();
                     lastLogged.clear();
@@ -166,7 +189,11 @@ public class LockService extends Service {
                     String address = device.getAddress();
                     if (state == BluetoothProfile.STATE_CONNECTED) {
                         cancelDiscovery(address);
-                        cancelPendingRetry(address);
+                        cancelRetries(address);
+                        releaseDetourAudioFocusFor(address);
+                        detourDeferredAddresses.remove(address);
+                        connectProbePending.remove(address);
+                        applies.remove(address);
                         if (Devices.isRegistered(LockService.this, address)) {
                             leAudioWatched.add(address);
                             logOnce(address, device, getString(R.string.log_le_audio_skip));
@@ -176,18 +203,25 @@ public class LockService extends Service {
                     }
                     notifyUiUpdated();
                     updateNotification();
+                    stopIfIdle();
                 }
                 return;
             }
 
             for (String address : new ArrayList<>(applies.keySet())) {
                 if (device == null || address.equals(device.getAddress())) {
-                    // Mid-detour the device is off LDAC, so finish the way back quickly.
-                    scheduleSingleRetry(address, Codec.isDetouring(address)
-                            ? DETOUR_RETURN_DELAY_MS : CODEC_CHANGE_DEBOUNCE_MS);
+                    if (Codec.isDetouring(address)) {
+                        // Do not keep pushing the detour return timer back on duplicate codec broadcasts.
+                        if (!pendingRetries.containsKey(address)) {
+                            scheduleSingleRetry(address, DETOUR_RETURN_DELAY_MS);
+                        }
+                    } else {
+                        scheduleSingleRetry(address, CODEC_CHANGE_DEBOUNCE_MS);
+                    }
                 }
             }
-            handler.postDelayed(LockService.this::updateNotification, 300);
+            handler.removeCallbacks(updateNotificationRunnable);
+            handler.postDelayed(updateNotificationRunnable, 300);
         }
     };
 
@@ -252,7 +286,10 @@ public class LockService extends Service {
                 BluetoothDevice device = adapter.getRemoteDevice(address);
                 if (isLeAudioConnected(device)) {
                     cancelDiscovery(address);
-                    cancelPendingRetry(address);
+                    cancelRetries(address);
+                    releaseDetourAudioFocusFor(address);
+                    detourDeferredAddresses.remove(address);
+                    connectProbePending.remove(address);
                     applies.remove(address);
                     leAudioWatched.add(address);
                     logOnce(address, device, getString(R.string.log_le_audio_skip));
@@ -308,13 +345,18 @@ public class LockService extends Service {
 
         boolean connected = ACTION_CONNECTED.equals(action);
         if ((connected || ACTION_APPLY.equals(action)) && address != null) {
+            detourDeferredAddresses.remove(address);
             if (connected) {
                 cancelDiscovery(address);
+                connectProbePending.add(address);
                 leAudioWatched.remove(address);
                 Codec.resetSession(address);
             } else {
-                // Only re-run discovery on manual Apply if target is LDAC (and not yet available).
-                if (prefs.targetFor(address).isLdac()) {
+                connectProbePending.remove(address);
+                DiscoveryState existing = discoveries.get(address);
+                // Re-run discovery on manual Apply if target is LDAC, or interrupt any active probe
+                // so switching to an already-available non-LDAC codec happens immediately.
+                if (prefs.targetFor(address).isLdac() || (existing != null && existing.active)) {
                     cancelDiscovery(address);
                 }
                 Codec.rearm(address, true);
@@ -329,7 +371,10 @@ public class LockService extends Service {
             updateWatchTimer();
         } else if (ACTION_LE_AUDIO_CONNECTED.equals(action) && address != null) {
             cancelDiscovery(address);
-            cancelPendingRetry(address);
+            cancelRetries(address);
+            releaseDetourAudioFocusFor(address);
+            detourDeferredAddresses.remove(address);
+            connectProbePending.remove(address);
             applies.remove(address);
             leAudioWatched.add(address);
             lastLogged.remove(address);
@@ -351,7 +396,10 @@ public class LockService extends Service {
             }
         } else if (ACTION_DISCONNECTED.equals(action) && address != null) {
             cancelDiscovery(address);
-            cancelPendingRetry(address);
+            cancelRetries(address);
+            releaseDetourAudioFocusFor(address);
+            detourDeferredAddresses.remove(address);
+            connectProbePending.remove(address);
             applies.remove(address);
             lastLogged.remove(address);
         } else if (ACTION_LE_AUDIO_DISCONNECTED.equals(action) && address != null) {
@@ -360,7 +408,10 @@ public class LockService extends Service {
             notifyUiUpdated();
         } else if (ACTION_UNREGISTERED.equals(action) && address != null) {
             cancelDiscovery(address);
-            cancelPendingRetry(address);
+            cancelRetries(address);
+            releaseDetourAudioFocusFor(address);
+            detourDeferredAddresses.remove(address);
+            connectProbePending.remove(address);
             applies.remove(address);
             leAudioWatched.remove(address);
             lastLogged.remove(address);
@@ -432,9 +483,27 @@ public class LockService extends Service {
         return BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC;
     }
 
+    private Object retryToken(String address) {
+        Object token = retryTokens.get(address);
+        if (token == null) {
+            token = new Object();
+            retryTokens.put(address, token);
+        }
+        return token;
+    }
+
     private void scheduleRetries(String address) {
+        cancelScheduledRetries(address);
+        Object token = retryToken(address);
         for (long delay : ATTEMPT_DELAYS_MS) {
-            handler.postDelayed(() -> attempt(address), delay);
+            handler.postDelayed(() -> attempt(address), token, delay);
+        }
+    }
+
+    private void cancelScheduledRetries(String address) {
+        Object token = retryTokens.get(address);
+        if (token != null) {
+            handler.removeCallbacksAndMessages(token);
         }
     }
 
@@ -453,6 +522,25 @@ public class LockService extends Service {
         if (prev != null) {
             handler.removeCallbacks(prev);
         }
+    }
+
+    private void cancelRetries(String address) {
+        cancelPendingRetry(address);
+        Object token = retryTokens.remove(address);
+        if (token != null) {
+            handler.removeCallbacksAndMessages(token);
+        }
+    }
+
+    private void cancelAllRetries() {
+        for (Runnable prev : pendingRetries.values()) {
+            handler.removeCallbacks(prev);
+        }
+        pendingRetries.clear();
+        for (Object token : retryTokens.values()) {
+            handler.removeCallbacksAndMessages(token);
+        }
+        retryTokens.clear();
     }
 
     private void updateWatchTimer() {
@@ -542,6 +630,12 @@ public class LockService extends Service {
             }
 
             prefs.setDeviceTarget(address, newTarget);
+            detourDeferredAddresses.remove(address);
+            connectProbePending.remove(address);
+            DiscoveryState existing = discoveries.get(address);
+            if (existing != null && existing.active) {
+                cancelDiscovery(address);
+            }
             Codec.rearm(address, true);
             applies.put(address, SystemClock.elapsedRealtime());
             lastLogged.remove(address);
@@ -795,6 +889,79 @@ public class LockService extends Service {
         return null;
     }
 
+    private boolean isMusicActive() {
+        try {
+            return audioManager != null && audioManager.isMusicActive();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private boolean isAudioPlaying(BluetoothDevice device) {
+        try {
+            return (a2dp != null && device != null && a2dp.isA2dpPlaying(device))
+                    || isMusicActive();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private void requestDetourAudioFocus(String address) {
+        if (audioManager == null) {
+            return;
+        }
+        handler.removeCallbacks(releaseDetourFocusRunnable);
+        if (detourFocusRequest == null) {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build();
+            detourFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener(focusChange -> { }, handler)
+                    .build();
+            try {
+                audioManager.requestAudioFocus(detourFocusRequest);
+            } catch (RuntimeException ignored) {
+                detourFocusRequest = null;
+                return;
+            }
+        }
+        detourFocusAddress = address;
+        detourFocusRequestedAt = SystemClock.elapsedRealtime();
+        handler.postDelayed(releaseDetourFocusRunnable, DETOUR_FOCUS_TIMEOUT_MS);
+    }
+
+    private void scheduleReleaseDetourAudioFocusFor(String address, long delayMs) {
+        if (detourFocusRequest == null || !address.equals(detourFocusAddress)) {
+            return;
+        }
+        handler.removeCallbacks(releaseDetourFocusRunnable);
+        handler.postDelayed(releaseDetourFocusRunnable, delayMs);
+    }
+
+    private void releaseDetourAudioFocusFor(String address) {
+        if (address != null && address.equals(detourFocusAddress)) {
+            releaseDetourAudioFocus();
+        }
+    }
+
+    private void releaseDetourAudioFocus() {
+        handler.removeCallbacks(releaseDetourFocusRunnable);
+        AudioFocusRequest req = detourFocusRequest;
+        detourFocusRequest = null;
+        detourFocusAddress = null;
+        detourFocusRequestedAt = 0L;
+        if (req != null && audioManager != null) {
+            try {
+                audioManager.abandonAudioFocusRequest(req);
+            } catch (RuntimeException ignored) {
+                // Ignore focus release errors.
+            }
+        }
+    }
+
     private void attempt(String address) {
         DiscoveryState ds = discoveries.get(address);
         if (ds != null && ds.active) {
@@ -810,6 +977,8 @@ public class LockService extends Service {
             device = adapter.getRemoteDevice(address);
             if (isLeAudioConnected(device)) {
                 cancelDiscovery(address);
+                releaseDetourAudioFocusFor(address);
+                detourDeferredAddresses.remove(address);
                 logOnce(address, device, getString(R.string.log_le_audio_skip));
                 updateNotification();
                 return;
@@ -821,10 +990,18 @@ public class LockService extends Service {
             return;
         }
 
-        // Whenever LDAC is absent from available codecs, run auto discovery (up to 2 attempts)
-        // so devices that reveal LDAC / AAC / SBC only after audio starts expose all codecs first.
-        if (!Codec.isDetouring(address)
-                && Codec.currentConfig(a2dp, device) != null
+        Prefs.Target target = prefs.targetFor(address);
+
+        // On connect (or whenever the requested codec / LDAC is absent), run auto discovery
+        // (up to 2 attempts) so devices that reveal LDAC / AAC / SBC only after audio starts
+        // expose all codecs first. Skip probing when manually applying an already-available non-LDAC codec.
+        BluetoothCodecConfig current = Codec.currentConfig(a2dp, device);
+        boolean shouldProbe = connectProbePending.contains(address)
+                || target.isLdac()
+                || !Codec.isCodecAvailable(a2dp, device, target.codecType);
+        if (shouldProbe
+                && !Codec.isDetouring(address)
+                && current != null
                 && !Codec.isCodecAvailable(a2dp, device, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC)) {
             if (ds == null) {
                 ds = new DiscoveryState();
@@ -835,20 +1012,68 @@ public class LockService extends Service {
                 return;
             }
         }
+        if (current != null) {
+            connectProbePending.remove(address);
+        }
 
-        Prefs.Target target = prefs.targetFor(address);
+        // Before an LDAC sample-rate detour while audio is actively playing, temporarily grab
+        // exclusive transient audio focus so the media player pauses cleanly (preventing AudioHAL
+        // StartStream retries from colliding with A2DP RECONFIG) and resumes once the switch settles.
+        // If an app ignores focus loss (e.g. games or multi-sound), defer the detour safely instead
+        // of risking an A2DP timeout disconnect, and auto-apply as soon as playback stops.
+        if (Codec.needsSampleRateDetour(a2dp, device, target)) {
+            boolean holdingHere = detourFocusRequest != null && address.equals(detourFocusAddress);
+            if (!holdingHere && isAudioPlaying(device)) {
+                if (detourDeferredAddresses.contains(address)) {
+                    if (isMusicActive()) {
+                        scheduleSingleRetry(address, DETOUR_DEFERRED_POLL_MS);
+                        return;
+                    }
+                    detourDeferredAddresses.remove(address);
+                } else {
+                    requestDetourAudioFocus(address);
+                    scheduleSingleRetry(address, DETOUR_PAUSE_INITIAL_MS);
+                    return;
+                }
+            }
+            if (holdingHere) {
+                long elapsed = SystemClock.elapsedRealtime() - detourFocusRequestedAt;
+                if (elapsed < DETOUR_PAUSE_INITIAL_MS
+                        || (isMusicActive() && elapsed < DETOUR_PAUSE_MAX_WAIT_MS)) {
+                    scheduleSingleRetry(address, DETOUR_PAUSE_POLL_MS);
+                    return;
+                }
+                if (isMusicActive()) {
+                    releaseDetourAudioFocusFor(address);
+                    detourDeferredAddresses.add(address);
+                    logOnce(address, device, getString(R.string.log_detour_deferred_playing));
+                    scheduleSingleRetry(address, DETOUR_DEFERRED_POLL_MS);
+                    updateNotification();
+                    return;
+                }
+            }
+        } else {
+            detourDeferredAddresses.remove(address);
+        }
+
+        detourDeferredAddresses.remove(address);
         Codec.Result result = Codec.apply(this, a2dp, device, target);
         if (result.outcome == Codec.Outcome.UNSUPPORTED
                 && target.isLdac()
                 && ds != null
                 && ds.exhausted) {
+            releaseDetourAudioFocusFor(address);
             updateNotification();
             return;
         }
 
+        boolean inFlight = Codec.isDetouring(address) || Codec.needsQualityConfirm(address);
+        if (!inFlight) {
+            scheduleReleaseDetourAudioFocusFor(address, DETOUR_RESUME_DELAY_MS);
+        }
+
         if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.DETOUR
-                || (result.outcome == Codec.Outcome.APPLIED
-                        && (Codec.isDetouring(address) || Codec.needsQualityConfirm(address)))) {
+                || (result.outcome == Codec.Outcome.APPLIED && inFlight)) {
             long delay = result.retryDelayMs > 0 ? result.retryDelayMs : WAITING_RETRY_MS;
             scheduleSingleRetry(address, delay);
             if (result.outcome == Codec.Outcome.WAITING) {
@@ -865,13 +1090,7 @@ public class LockService extends Service {
         final int attemptNo = ds.attempts;
         final String devName = Devices.name(device);
 
-        boolean playing = false;
-        try {
-            playing = (a2dp != null && a2dp.isA2dpPlaying(device))
-                    || (audioManager != null && audioManager.isMusicActive());
-        } catch (RuntimeException ignored) {
-            // Fall through to play probe noise.
-        }
+        boolean playing = isAudioPlaying(device);
 
         updateWatchTimer();
         if (playing) {
@@ -934,6 +1153,7 @@ public class LockService extends Service {
         if (Codec.isCodecAvailable(a2dp, device, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC)) {
             ds.active = false;
             discoveries.remove(address);
+            connectProbePending.remove(address);
             prefs.log(getString(R.string.log_discovery_found,
                     devName, attemptNo, DISCOVERY_MAX_ATTEMPTS));
             notifyUiUpdated();
@@ -957,6 +1177,7 @@ public class LockService extends Service {
         } else {
             ds.active = false;
             ds.exhausted = true;
+            connectProbePending.remove(address);
             prefs.log(getString(R.string.log_discovery_done,
                     devName, DISCOVERY_MAX_ATTEMPTS, DISCOVERY_MAX_ATTEMPTS, currentText, supSuffix));
             notifyUiUpdated();
@@ -979,7 +1200,10 @@ public class LockService extends Service {
     public void onDestroy() {
         running = false;
         cancelAllDiscoveries();
-        pendingRetries.clear();
+        cancelAllRetries();
+        releaseDetourAudioFocus();
+        detourDeferredAddresses.clear();
+        connectProbePending.clear();
         handler.removeCallbacksAndMessages(null);
         if (receiverRegistered) {
             unregisterReceiver(a2dpReceiver);

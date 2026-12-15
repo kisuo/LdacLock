@@ -45,8 +45,16 @@ final class Codec {
 
     /** Stops a tug-of-war if the phone or headset keeps reverting the setting. */
     private static final int MAX_APPLIES = 8;
-    /** How long a detour through another codec may take before it is abandoned. */
+    /** How long a full detour (off LDAC and back) may take before it is abandoned. */
     private static final long DETOUR_TIMEOUT_MS = 15000;
+    /** How long leaving LDAC for a detour codec may take before trying the next fallback codec. */
+    private static final long DETOUR_LEAVE_TIMEOUT_MS = 1500;
+    /** Minimum time to stay on the detour codec so AVDTP CLOSE + SETCONFIG finishes before returning. */
+    private static final long DETOUR_MIN_DWELL_MS = 650;
+    /** Delay after requesting a detour codec so AVDTP close/setconfig and AudioHAL settle cleanly. */
+    private static final long DETOUR_CHECK_DELAY_MS = 700;
+    /** Check-back delay after requesting the return to LDAC before bitrate confirmation settles. */
+    private static final long RETURN_CHECK_DELAY_MS = 500;
     /** How long a codec switch may take before issuing another request. */
     private static final long RETURN_SETTLE_MS = 3000;
     /** Brief settle delay after entering LDAC before sending the LDAC bitrate confirmation. */
@@ -104,7 +112,8 @@ final class Codec {
         int lastQuality;
         boolean needsQualityApply;
         long ldacLandedAt;
-        boolean detourUsed;
+        int detourTriedMask;
+        boolean detourCompleted;
         boolean detouring;
         long detourAt;
         long returnUntil;
@@ -133,18 +142,16 @@ final class Codec {
      * Allow a fresh round of attempts. When {@code cancelDetour} is true (e.g. an explicit
      * target change by the user), any in-flight detour or settle wait is cleared immediately.
      */
-    /**
-     * Allow a fresh round of attempts. When {@code cancelDetour} is true (e.g. an explicit
-     * target change by the user), any in-flight detour or settle wait is cleared immediately.
-     */
     static void rearm(String address, boolean cancelDetour) {
         Session s = session(address);
         if (s.detouring && !cancelDetour) {
             return;
         }
         s.applies = 0;
-        s.detourUsed = false;
+        s.detourTriedMask = 0;
+        s.detourCompleted = false;
         s.detouring = false;
+        s.detourAt = 0;
         s.returnUntil = 0;
         s.ldacLandedAt = 0;
     }
@@ -157,6 +164,36 @@ final class Codec {
     /** True while waiting to re-confirm LDAC bitrate after switching from another codec. */
     static boolean needsQualityConfirm(String address) {
         return session(address).needsQualityApply;
+    }
+
+    /** True if the next apply step will need a detour off LDAC to change the sample rate. */
+    static boolean needsSampleRateDetour(BluetoothA2dp a2dp, BluetoothDevice device, Prefs.Target target) {
+        if (a2dp == null || device == null || target == null || !target.isLdac()) {
+            return false;
+        }
+        Session s = session(device.getAddress());
+        if (s.detouring || s.detourCompleted) {
+            return false;
+        }
+        try {
+            BluetoothCodecStatus status = status(a2dp, device);
+            BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
+            if (current == null || current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
+                return false;
+            }
+            BluetoothCodecConfig ldac = selectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC);
+            int capRate = ldac == null ? 0 : ldac.getSampleRate();
+            int wantedRate = pick(target.sampleRate, capRate, current.getSampleRate());
+            return current.getSampleRate() != wantedRate
+                    && detourCodec(status, s.detourTriedMask) >= 0;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Current LDAC playback quality for UI display, matching {@link #describeCurrent}. */
+    static int currentQuality(String address, BluetoothCodecConfig current) {
+        return (int) effectiveQuality(current, session(address));
     }
 
     static BluetoothCodecStatus status(BluetoothA2dp a2dp, BluetoothDevice device)
@@ -362,6 +399,13 @@ final class Codec {
                 // Switch to LDAC was already requested and has not landed yet.
                 return new Result(Outcome.WAITING, "");
             }
+            if (s.detouring) {
+                long detourElapsed = now - s.detourAt;
+                if (detourElapsed < DETOUR_MIN_DWELL_MS) {
+                    // Never send LDAC while the detour codec's AVDTP SETCONFIG is still in flight.
+                    return new Result(Outcome.WAITING, "", (DETOUR_MIN_DWELL_MS - detourElapsed) + 50L);
+                }
+            }
             if (ldac == null) {
                 if (detourLive) {
                     return new Result(Outcome.WAITING, "");
@@ -387,15 +431,25 @@ final class Codec {
                     quality);
             setPreference(a2dp, device, req);
             s.returnUntil = now + RETURN_SETTLE_MS;
+            if (s.detouring) {
+                s.detourCompleted = true;
+            }
             s.applies++;
             s.lastQuality = 0;
             s.needsQualityApply = true;
             s.ldacLandedAt = 0;
-            return new Result(Outcome.APPLIED, describe(context, req, 0));
+            return new Result(Outcome.APPLIED, describe(context, req, 0), RETURN_CHECK_DELAY_MS);
         }
 
-        if (detourLive && s.returnUntil == 0) {
-            return new Result(Outcome.WAITING, "");
+        if (s.detouring && s.returnUntil == 0) {
+            // We requested a detour codec and have not observed leaving LDAC yet.
+            // If we're still on LDAC past DETOUR_LEAVE_TIMEOUT_MS, the detour codec was likely
+            // rejected and rolled back, so stop waiting and fall back to the next detour codec.
+            long leaveElapsed = now - s.detourAt;
+            if (leaveElapsed < DETOUR_LEAVE_TIMEOUT_MS) {
+                return new Result(Outcome.WAITING, "",
+                        Math.min(300L, (DETOUR_LEAVE_TIMEOUT_MS - leaveElapsed) + 50L));
+            }
         }
         s.detouring = false;
         s.returnUntil = 0;
@@ -408,8 +462,8 @@ final class Codec {
 
         boolean rateDiffers = current.getSampleRate() != rate;
         boolean rateStuck = false;
-        if (rateDiffers && s.detourUsed) {
-            // The rate change was already tried this round; keep what the device insists on.
+        if (rateDiffers && s.detourCompleted) {
+            // A full detour already returned to LDAC without changing rate; keep what the device insists on.
             rateStuck = true;
             rate = current.getSampleRate();
             rateDiffers = false;
@@ -427,23 +481,24 @@ final class Codec {
         }
 
         if (rateDiffers) {
-            int other = detourCodec(status);
+            int other = detourCodec(status, s.detourTriedMask);
             if (other >= 0) {
                 // First half of the detour; the way back sets every value at once.
                 setPreference(a2dp, device, new BluetoothCodecConfig.Builder()
                         .setCodecType(other)
                         .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
                         .build());
-                s.detourUsed = true;
+                s.detourTriedMask |= capBit(other);
                 s.detouring = true;
                 s.detourAt = now;
+                s.returnUntil = 0;
                 s.applies++;
                 s.lastQuality = 0;
                 s.needsQualityApply = false;
                 s.ldacLandedAt = 0;
-                return new Result(Outcome.DETOUR, codecName(context, other));
+                return new Result(Outcome.DETOUR, codecName(context, other), DETOUR_CHECK_DELAY_MS);
             }
-            // No other codec to step onto: ask directly and accept what the stack does.
+            // No untried detour codec left: ask directly and accept what the stack does.
         }
 
         boolean confirmingQuality = s.needsQualityApply;
@@ -459,7 +514,7 @@ final class Codec {
 
         BluetoothCodecConfig req = ldacConfig(rate, bits, channel, quality);
         setPreference(a2dp, device, req);
-        s.detourUsed |= rateDiffers;
+        s.detourCompleted |= rateDiffers;
         s.applies++;
         s.lastQuality = quality;
         s.needsQualityApply = false;
@@ -489,13 +544,20 @@ final class Codec {
         return null;
     }
 
-    /** A codec both sides support to step onto briefly, or -1 if there is none. */
-    private static int detourCodec(BluetoothCodecStatus status) {
-        if (selectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC) != null) {
-            return BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC;
-        }
-        if (selectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC) != null) {
-            return BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC;
+    /**
+     * Next untried codec both sides support to step onto briefly, or -1 if none remain.
+     * Prefer SBC (mandatory A2DP baseline, least likely to get REJ SETCONFIG), then aptX, then AAC.
+     */
+    private static int detourCodec(BluetoothCodecStatus status, int triedMask) {
+        int[] order = {
+                BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC,
+                BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX,
+                BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC
+        };
+        for (int type : order) {
+            if ((triedMask & capBit(type)) == 0 && selectable(status, type) != null) {
+                return type;
+            }
         }
         return -1;
     }
@@ -521,7 +583,7 @@ final class Codec {
      * on stacks that do not report it back, whatever was last set in this connection.
      */
     private static long effectiveQuality(BluetoothCodecConfig current, Session s) {
-        long reported = current.getCodecSpecific1();
+        long reported = current == null ? 0 : current.getCodecSpecific1();
         if (reported != 0) {
             return reported;
         }

@@ -25,6 +25,7 @@ import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -45,6 +46,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.IntConsumer;
 
 public class MainActivity extends Activity {
@@ -52,6 +54,8 @@ public class MainActivity extends Activity {
     private static final int REQ_ASSOCIATE = 2;
     /** Boolean launch extra: apply to connected devices as soon as the app opens. */
     private static final String EXTRA_APPLY = "apply";
+    /** Short hold window after clicking Apply so detour/settle doesn't flicker top spinners. */
+    private static final long APPLY_HOLD_MS = 4500L;
 
     private static final String[] CODEC_LABELS = {"LDAC", "AAC", "aptX", "SBC"};
     private static final int[] CODEC_VALUES = {
@@ -73,6 +77,7 @@ public class MainActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refreshRunnable = this::refresh;
+    private final Runnable applyingExpiryRunnable = this::refresh;
 
     private Prefs prefs;
     private BluetoothAdapter adapter;
@@ -88,14 +93,22 @@ public class MainActivity extends Activity {
     private String pendingRegisterAddress;
     private Runnable pendingRegisterApply;
     private final List<BluetoothDevice> activeConnectedDevices = new ArrayList<>();
+    private String[] activeDevicePickerNames;
     private boolean bindingActiveControls;
     /** Dynamic codec choices currently loaded into the top codec spinner. */
     private int[] activeCodecValues = CODEC_VALUES;
-    /** Last values programmatically bound to the top controls (prevents async spinner echoes). */
-    private int boundCodec;
-    private int boundRate;
-    private int boundBits;
-    private int boundQuality;
+    /** Current active (baseline) values shown in the top editor for selectedActiveAddress. */
+    private int baselineCodec;
+    private int baselineRate;
+    private int baselineBits;
+    private int baselineQuality;
+    /** True while the user has unapplied spinner edits in the top editor. */
+    private boolean draftDirty;
+    private String draftAddress;
+    /** Pending apply target held briefly while A2DP detour / bitrate confirmation completes. */
+    private String applyingAddress;
+    private Prefs.Target applyingTarget;
+    private long applyingUntilMs;
 
     private TextView activeDeviceEmpty;
     private View activeControls;
@@ -104,7 +117,9 @@ public class MainActivity extends Activity {
     private TextView activeDeviceName;
     private TextView activeDeviceStatus;
     private View leAudioBanner;
+    private View activeA2dpControls;
     private Button applyButton;
+    private Button cancelButton;
     private Spinner codecSpinner;
     private View ldacOptions;
     private Spinner rateSpinner;
@@ -172,7 +187,9 @@ public class MainActivity extends Activity {
         activeDeviceName = findViewById(R.id.active_device_name);
         activeDeviceStatus = findViewById(R.id.active_device_status);
         leAudioBanner = findViewById(R.id.le_audio_banner);
+        activeA2dpControls = findViewById(R.id.active_a2dp_controls);
         applyButton = findViewById(R.id.apply);
+        cancelButton = findViewById(R.id.cancel_changes);
         codecSpinner = findViewById(R.id.codec);
         ldacOptions = findViewById(R.id.ldac_options);
         rateSpinner = findViewById(R.id.rate);
@@ -207,10 +224,10 @@ public class MainActivity extends Activity {
         setupSpinnerAdapter(bitsSpinner, BITS_LABELS);
         setupSpinnerAdapter(qualitySpinner, qualityLabels);
 
-        codecSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(true)));
-        rateSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(false)));
-        bitsSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(false)));
-        qualitySpinner.setOnItemSelectedListener(onActiveControlSelected(() -> saveActiveDeviceFromTop(false)));
+        codecSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> onActiveControlChanged(true)));
+        rateSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> onActiveControlChanged(false)));
+        bitsSpinner.setOnItemSelectedListener(onActiveControlSelected(() -> onActiveControlChanged(false)));
+        qualitySpinner.setOnItemSelectedListener(onActiveControlSelected(() -> onActiveControlChanged(false)));
 
         activeDevicePicker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
@@ -221,6 +238,7 @@ public class MainActivity extends Activity {
                 String chosenAddr = activeConnectedDevices.get(position).getAddress();
                 if (!chosenAddr.equals(selectedActiveAddress)) {
                     selectedActiveAddress = chosenAddr;
+                    clearDraftState();
                     bindActiveDeviceControls(activeConnectedDevices.get(position));
                 }
             }
@@ -231,36 +249,51 @@ public class MainActivity extends Activity {
         });
 
         applyButton.setOnClickListener(view -> {
-            if (selectedActiveAddress != null) {
-                BluetoothDevice dev = findActiveDevice(selectedActiveAddress);
-                if (isLeAudioConnected(dev)) {
-                    toast(getString(R.string.toast_le_audio_apply_blocked));
-                    return;
-                }
-                Prefs.Target saved = prefs.targetFor(selectedActiveAddress);
-                if (saved.codecType != boundCodec) {
-                    prefs.setDeviceTarget(selectedActiveAddress, new Prefs.Target(
-                            boundCodec, boundRate, boundBits, boundQuality));
-                    refreshDeviceListOnly();
-                }
-                applyDevice(selectedActiveAddress);
-            } else {
-                applyNow();
-            }
-        });
-        findViewById(R.id.open_bt_settings_banner).setOnClickListener(view -> openBluetoothSettings());
-        findViewById(R.id.open_bt_settings).setOnClickListener(view -> openBluetoothSettings());
-        findViewById(R.id.reset_default).setOnClickListener(view -> {
             if (selectedActiveAddress == null) {
                 return;
             }
-            prefs.clearDeviceTarget(selectedActiveAddress);
             BluetoothDevice dev = findActiveDevice(selectedActiveAddress);
-            String name = dev != null ? Devices.name(dev) : selectedActiveAddress;
-            prefs.log(getString(R.string.log_device_restored_default, name));
-            refresh();
-            if (!isLeAudioConnected(dev)) {
-                applyDevice(selectedActiveAddress);
+            if (isLeAudioConnected(dev)) {
+                toast(getString(R.string.toast_le_audio_apply_blocked));
+                refresh();
+                return;
+            }
+            if (dev == null || !isA2dpConnected(dev)) {
+                refresh();
+                return;
+            }
+            Prefs.Target updated = readTopDraftTarget();
+            if (updated == null || !hasPendingActiveChanges()) {
+                updateActiveActionButtons(false);
+                return;
+            }
+            prefs.setDeviceTarget(selectedActiveAddress, updated);
+            String name = Devices.name(dev);
+            prefs.log(getString(R.string.log_device_saved, name, updated.describe(this)));
+
+            beginApplyingTarget(selectedActiveAddress, updated);
+            baselineCodec = updated.codecType;
+            baselineRate = updated.sampleRate;
+            baselineBits = updated.bits;
+            baselineQuality = updated.quality;
+            clearDraftState();
+            updateActiveActionButtons(false);
+
+            refreshDeviceListOnly();
+            applyDevice(selectedActiveAddress);
+        });
+        findViewById(R.id.open_bt_settings_banner).setOnClickListener(view -> openBluetoothSettings());
+        findViewById(R.id.open_bt_settings).setOnClickListener(view -> openBluetoothSettings());
+        cancelButton.setOnClickListener(view -> {
+            if (selectedActiveAddress == null) {
+                return;
+            }
+            clearDraftState();
+            BluetoothDevice dev = findActiveDevice(selectedActiveAddress);
+            if (dev != null) {
+                bindActiveDeviceControls(dev);
+            } else {
+                updateActiveActionButtons(false);
             }
         });
         findViewById(R.id.clear_log).setOnClickListener(view -> {
@@ -358,39 +391,147 @@ public class MainActivity extends Activity {
         return availableValues[0];
     }
 
-    private void saveActiveDeviceFromTop(boolean updateVisibility) {
-        if (selectedActiveAddress == null) {
+    private void onActiveControlChanged(boolean codecChanged) {
+        if (selectedActiveAddress == null || activeA2dpControls.getVisibility() != View.VISIBLE) {
             return;
         }
         int codecPos = codecSpinner.getSelectedItemPosition();
         if (codecPos < 0 || codecPos >= activeCodecValues.length) {
             return;
         }
-        int codec = activeCodecValues[codecPos];
-        int rate = RATE_VALUES[rateSpinner.getSelectedItemPosition()];
-        int bits = BITS_VALUES[bitsSpinner.getSelectedItemPosition()];
-        int quality = QUALITY_VALUES[qualitySpinner.getSelectedItemPosition()];
+        if (codecChanged) {
+            updateLdacVisibility(ldacOptions, activeCodecValues[codecPos]);
+        }
+        boolean hasChanges = hasPendingActiveChanges();
+        if (hasChanges) {
+            clearApplyingState();
+            draftDirty = true;
+            draftAddress = selectedActiveAddress;
+        } else {
+            clearDraftState();
+        }
+        updateActiveActionButtons(hasChanges);
+    }
 
-        if (updateVisibility) {
-            updateLdacVisibility(ldacOptions, codec);
+    private Prefs.Target readTopDraftTarget() {
+        int codecPos = codecSpinner.getSelectedItemPosition();
+        int ratePos = rateSpinner.getSelectedItemPosition();
+        int bitsPos = bitsSpinner.getSelectedItemPosition();
+        int qualityPos = qualitySpinner.getSelectedItemPosition();
+        if (codecPos < 0 || codecPos >= activeCodecValues.length
+                || ratePos < 0 || ratePos >= RATE_VALUES.length
+                || bitsPos < 0 || bitsPos >= BITS_VALUES.length
+                || qualityPos < 0 || qualityPos >= QUALITY_VALUES.length) {
+            return null;
+        }
+        return new Prefs.Target(
+                activeCodecValues[codecPos],
+                RATE_VALUES[ratePos],
+                BITS_VALUES[bitsPos],
+                QUALITY_VALUES[qualityPos]);
+    }
+
+    private boolean hasPendingActiveChanges() {
+        if (selectedActiveAddress == null || activeA2dpControls.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        Prefs.Target draft = readTopDraftTarget();
+        if (draft == null) {
+            return false;
+        }
+        if (draft.codecType != baselineCodec) {
+            return true;
+        }
+        if (!draft.isLdac()) {
+            return false;
+        }
+        return draft.sampleRate != baselineRate
+                || draft.bits != baselineBits
+                || draft.quality != baselineQuality;
+    }
+
+    private void updateActiveActionButtons(boolean enabled) {
+        applyButton.setEnabled(enabled);
+        cancelButton.setEnabled(enabled);
+    }
+
+    private void clearDraftState() {
+        draftDirty = false;
+        draftAddress = null;
+    }
+
+    private void beginApplyingTarget(String address, Prefs.Target target) {
+        applyingAddress = address;
+        applyingTarget = target;
+        applyingUntilMs = SystemClock.elapsedRealtime() + APPLY_HOLD_MS;
+        handler.removeCallbacks(applyingExpiryRunnable);
+        handler.postDelayed(applyingExpiryRunnable, APPLY_HOLD_MS + 100L);
+    }
+
+    private void clearApplyingState() {
+        applyingAddress = null;
+        applyingTarget = null;
+        applyingUntilMs = 0L;
+        handler.removeCallbacks(applyingExpiryRunnable);
+    }
+
+    private static boolean matchesCurrent(Prefs.Target target, String address,
+            BluetoothCodecConfig current) {
+        if (current == null || current.getCodecType() != target.codecType) {
+            return false;
+        }
+        if (!target.isLdac()) {
+            return true;
+        }
+        return !Codec.isDetouring(address)
+                && !Codec.needsQualityConfirm(address)
+                && current.getSampleRate() == target.sampleRate
+                && current.getBitsPerSample() == target.bits
+                && Codec.currentQuality(address, current) == target.quality;
+    }
+
+    private Prefs.Target computeBaseline(BluetoothDevice device, int[] availableCodecs) {
+        String address = device.getAddress();
+        Prefs.Target saved = prefs.targetFor(address);
+        long now = SystemClock.elapsedRealtime();
+        BluetoothCodecConfig current = a2dp == null ? null : Codec.currentConfig(a2dp, device);
+
+        if (applyingTarget != null && address.equals(applyingAddress)) {
+            if (matchesCurrent(applyingTarget, address, current) || now >= applyingUntilMs) {
+                clearApplyingState();
+            } else {
+                int codec = pickDisplayCodec(availableCodecs, applyingTarget.codecType, device);
+                return new Prefs.Target(codec, applyingTarget.sampleRate,
+                        applyingTarget.bits, applyingTarget.quality);
+            }
         }
 
-        boolean changedFromBound = codec != boundCodec
-                || rate != boundRate
-                || bits != boundBits
-                || quality != boundQuality;
-        if (!changedFromBound) {
-            return;
+        if (Codec.isDetouring(address) || Codec.needsQualityConfirm(address)) {
+            int codec = pickDisplayCodec(availableCodecs, saved.codecType, device);
+            return new Prefs.Target(codec, saved.sampleRate, saved.bits, saved.quality);
         }
 
-        boundCodec = codec;
-        boundRate = rate;
-        boundBits = bits;
-        boundQuality = quality;
+        if (current != null) {
+            int currentCodec = current.getCodecType();
+            int codec = indexOf(availableCodecs, currentCodec) >= 0
+                    ? currentCodec
+                    : pickDisplayCodec(availableCodecs, saved.codecType, device);
+            if (codec == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC
+                    && currentCodec == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
+                int rate = indexOf(RATE_VALUES, current.getSampleRate()) >= 0
+                        ? current.getSampleRate() : saved.sampleRate;
+                int bits = indexOf(BITS_VALUES, current.getBitsPerSample()) >= 0
+                        ? current.getBitsPerSample() : saved.bits;
+                int activeQuality = Codec.currentQuality(address, current);
+                int quality = indexOf(QUALITY_VALUES, activeQuality) >= 0
+                        ? activeQuality : saved.quality;
+                return new Prefs.Target(codec, rate, bits, quality);
+            }
+            return new Prefs.Target(codec, saved.sampleRate, saved.bits, saved.quality);
+        }
 
-        Prefs.Target updated = new Prefs.Target(codec, rate, bits, quality);
-        prefs.setDeviceTarget(selectedActiveAddress, updated);
-        refreshDeviceListOnly();
+        int codec = pickDisplayCodec(availableCodecs, saved.codecType, device);
+        return new Prefs.Target(codec, saved.sampleRate, saved.bits, saved.quality);
     }
 
     private BluetoothDevice findActiveDevice(String address) {
@@ -478,6 +619,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         handler.removeCallbacks(refreshRunnable);
+        handler.removeCallbacks(applyingExpiryRunnable);
         if (receiverRegistered) {
             unregisterReceiver(receiver);
             unregisterReceiver(stateReceiver);
@@ -508,6 +650,17 @@ public class MainActivity extends Activity {
                     // Device or OS build without LE Audio support.
                 }
             }
+        }
+    }
+
+    private boolean isA2dpConnected(BluetoothDevice device) {
+        if (device == null || a2dp == null) {
+            return false;
+        }
+        try {
+            return a2dp.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED;
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 
@@ -594,7 +747,11 @@ public class MainActivity extends Activity {
 
     private void showNoActiveDevice(String message) {
         activeConnectedDevices.clear();
+        activeDevicePickerNames = null;
         selectedActiveAddress = null;
+        clearDraftState();
+        clearApplyingState();
+        updateActiveActionButtons(false);
         activeControls.setVisibility(View.GONE);
         activeDeviceEmpty.setVisibility(View.VISIBLE);
         activeDeviceEmpty.setText(message);
@@ -623,6 +780,7 @@ public class MainActivity extends Activity {
         if (selected == null) {
             selected = activeConnectedDevices.get(0);
             selectedActiveAddress = selected.getAddress();
+            clearDraftState();
         }
 
         bindingActiveControls = true;
@@ -638,9 +796,13 @@ public class MainActivity extends Activity {
                         selectedIdx = i;
                     }
                 }
-                setupSpinnerAdapter(activeDevicePicker, names);
-                activeDevicePicker.setSelection(selectedIdx, false);
+                if (!Arrays.equals(activeDevicePickerNames, names)) {
+                    activeDevicePickerNames = names;
+                    setupSpinnerAdapter(activeDevicePicker, names);
+                }
+                setSpinnerIfDifferent(activeDevicePicker, selectedIdx);
             } else {
+                activeDevicePickerNames = null;
                 activeDevicePickerRow.setVisibility(View.GONE);
             }
         } finally {
@@ -652,51 +814,79 @@ public class MainActivity extends Activity {
 
     private void bindActiveDeviceControls(BluetoothDevice device) {
         String address = device.getAddress();
-        Prefs.Target target = prefs.targetFor(address);
-
         activeDeviceName.setText(Devices.name(device));
         boolean onLeAudio = isLeAudioConnected(device);
         if (onLeAudio) {
             activeDeviceStatus.setText(getString(R.string.status_current, "LE Audio (LC3)"));
             leAudioBanner.setVisibility(View.VISIBLE);
-            applyButton.setEnabled(false);
-            applyButton.setText(R.string.btn_le_audio_connected);
-        } else {
-            String current = a2dp == null ? null : Codec.describeCurrent(this, a2dp, device);
-            String supported = a2dp == null ? null : Codec.describeSupported(this, a2dp, device);
-            StringBuilder status = new StringBuilder();
-            status.append(getString(R.string.status_current,
-                    current == null ? getString(R.string.codec_unavailable) : current));
-            if (supported != null) {
-                status.append('\n').append(getString(R.string.status_supported, supported));
-            }
-            activeDeviceStatus.setText(status.toString());
-            leAudioBanner.setVisibility(View.GONE);
-            applyButton.setEnabled(true);
-            applyButton.setText(R.string.btn_apply_now);
+            activeA2dpControls.setVisibility(View.GONE);
+            clearDraftState();
+            clearApplyingState();
+            updateActiveActionButtons(false);
+            return;
         }
 
-        CodecChoices choices = codecChoicesFor(device, true, onLeAudio);
-        int displayCodec = pickDisplayCodec(choices.values, target.codecType, device);
+        String current = a2dp == null ? null : Codec.describeCurrent(this, a2dp, device);
+        String supported = a2dp == null ? null : Codec.describeSupported(this, a2dp, device);
+        StringBuilder status = new StringBuilder();
+        status.append(getString(R.string.status_current,
+                current == null ? getString(R.string.codec_unavailable) : current));
+        if (supported != null) {
+            status.append('\n').append(getString(R.string.status_supported, supported));
+        }
+        activeDeviceStatus.setText(status.toString());
+        leAudioBanner.setVisibility(View.GONE);
+        activeA2dpControls.setVisibility(View.VISIBLE);
 
-        bindingActiveControls = true;
-        try {
-            if (!Arrays.equals(activeCodecValues, choices.values)) {
+        CodecChoices choices = codecChoicesFor(device, true, false);
+        Prefs.Target baseline = computeBaseline(device, choices.values);
+        baselineCodec = baseline.codecType;
+        baselineRate = baseline.sampleRate;
+        baselineBits = baseline.bits;
+        baselineQuality = baseline.quality;
+
+        boolean preserveDraft = draftDirty && address.equals(draftAddress);
+        if (!preserveDraft) {
+            clearDraftState();
+            bindingActiveControls = true;
+            try {
+                if (!Arrays.equals(activeCodecValues, choices.values)) {
+                    activeCodecValues = choices.values;
+                    setupSpinnerAdapter(codecSpinner, choices.labels);
+                }
+                setSpinnerIfDifferent(codecSpinner, indexOfOrZero(activeCodecValues, baselineCodec));
+                setSpinnerIfDifferent(rateSpinner, indexOfOrZero(RATE_VALUES, baselineRate));
+                setSpinnerIfDifferent(bitsSpinner, indexOfOrZero(BITS_VALUES, baselineBits));
+                setSpinnerIfDifferent(qualitySpinner, indexOfOrZero(QUALITY_VALUES, baselineQuality));
+                updateLdacVisibility(ldacOptions, baselineCodec);
+            } finally {
+                bindingActiveControls = false;
+            }
+            updateActiveActionButtons(false);
+            return;
+        }
+
+        if (!Arrays.equals(activeCodecValues, choices.values)) {
+            int prevPos = codecSpinner.getSelectedItemPosition();
+            int prevDraftCodec = (prevPos >= 0 && prevPos < activeCodecValues.length)
+                    ? activeCodecValues[prevPos] : baselineCodec;
+            bindingActiveControls = true;
+            try {
                 activeCodecValues = choices.values;
                 setupSpinnerAdapter(codecSpinner, choices.labels);
+                int keepCodec = indexOf(activeCodecValues, prevDraftCodec) >= 0
+                        ? prevDraftCodec : baselineCodec;
+                setSpinnerIfDifferent(codecSpinner, indexOfOrZero(activeCodecValues, keepCodec));
+                updateLdacVisibility(ldacOptions, keepCodec);
+            } finally {
+                bindingActiveControls = false;
             }
-            setSpinnerIfDifferent(codecSpinner, indexOfOrZero(activeCodecValues, displayCodec));
-            setSpinnerIfDifferent(rateSpinner, indexOfOrZero(RATE_VALUES, target.sampleRate));
-            setSpinnerIfDifferent(bitsSpinner, indexOfOrZero(BITS_VALUES, target.bits));
-            setSpinnerIfDifferent(qualitySpinner, indexOfOrZero(QUALITY_VALUES, target.quality));
-            updateLdacVisibility(ldacOptions, displayCodec);
-            boundCodec = displayCodec;
-            boundRate = target.sampleRate;
-            boundBits = target.bits;
-            boundQuality = target.quality;
-        } finally {
-            bindingActiveControls = false;
         }
+        boolean hasChanges = hasPendingActiveChanges();
+        if (!hasChanges) {
+            clearDraftState();
+        }
+        updateActiveActionButtons(hasChanges);
     }
 
     private static void setSpinnerIfDifferent(Spinner spinner, int index) {
@@ -709,9 +899,12 @@ public class MainActivity extends Activity {
         deviceList.removeAllViews();
 
         List<BluetoothDevice> shown = new ArrayList<>();
-        for (BluetoothDevice device : adapter.getBondedDevices()) {
-            if (connected.contains(device) || registered.containsKey(key(device)) || isAudio(device)) {
-                shown.add(device);
+        Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+        if (bonded != null) {
+            for (BluetoothDevice device : bonded) {
+                if (connected.contains(device) || registered.containsKey(key(device)) || isAudio(device)) {
+                    shown.add(device);
+                }
             }
         }
         shown.sort((a, b) -> {
@@ -869,8 +1062,15 @@ public class MainActivity extends Activity {
                     prefs.setDeviceTarget(address, updated);
                     prefs.log(getString(R.string.log_device_saved,
                             Devices.name(device), updated.describe(MainActivity.this)));
+                    boolean applyLive = canApplyNow && isA2dpConnected(device) && !isLeAudioConnected(device);
+                    if (address.equals(selectedActiveAddress)) {
+                        clearDraftState();
+                        if (applyLive) {
+                            beginApplyingTarget(address, updated);
+                        }
+                    }
                     refresh();
-                    if (canApplyNow) {
+                    if (applyLive) {
                         applyDevice(address);
                     }
                 })
@@ -880,8 +1080,16 @@ public class MainActivity extends Activity {
             dialog.setNeutralButton(R.string.btn_restore_default, (d, which) -> {
                 prefs.clearDeviceTarget(address);
                 prefs.log(getString(R.string.log_device_restored_default, Devices.name(device)));
+                boolean applyLive = canApplyNow && isA2dpConnected(device) && !isLeAudioConnected(device);
+                if (address.equals(selectedActiveAddress)) {
+                    clearDraftState();
+                    if (applyLive && Codec.isCodecAvailable(
+                            a2dp, device, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC)) {
+                        beginApplyingTarget(address, prefs.defaultTarget());
+                    }
+                }
                 refresh();
-                if (canApplyNow) {
+                if (applyLive) {
                     applyDevice(address);
                 }
             });

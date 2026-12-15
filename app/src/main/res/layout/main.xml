@@ -124,19 +124,8 @@
                         android:text="@string/btn_open_bt_settings" />
                 </LinearLayout>
 
-                <LinearLayout style="@style/SettingRow">
-
-                    <TextView
-                        style="@style/SettingLabel"
-                        android:text="@string/label_codec" />
-
-                    <Spinner
-                        android:id="@+id/codec"
-                        style="@style/SettingSpinner" />
-                </LinearLayout>
-
                 <LinearLayout
-                    android:id="@+id/ldac_options"
+                    android:id="@+id/active_a2dp_controls"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical">
@@ -145,55 +134,75 @@
 
                         <TextView
                             style="@style/SettingLabel"
-                            android:text="@string/label_sample_rate" />
+                            android:text="@string/label_codec" />
 
                         <Spinner
-                            android:id="@+id/rate"
+                            android:id="@+id/codec"
                             style="@style/SettingSpinner" />
                     </LinearLayout>
 
-                    <LinearLayout style="@style/SettingRow">
-
-                        <TextView
-                            style="@style/SettingLabel"
-                            android:text="@string/label_bits" />
-
-                        <Spinner
-                            android:id="@+id/bits"
-                            style="@style/SettingSpinner" />
-                    </LinearLayout>
-
-                    <LinearLayout style="@style/SettingRow">
-
-                        <TextView
-                            style="@style/SettingLabel"
-                            android:text="@string/label_bitrate" />
-
-                        <Spinner
-                            android:id="@+id/quality"
-                            style="@style/SettingSpinner" />
-                    </LinearLayout>
-                </LinearLayout>
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-
-                    <Button
-                        android:id="@+id/apply"
-                        android:layout_width="0dp"
+                    <LinearLayout
+                        android:id="@+id/ldac_options"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="@string/btn_apply_now" />
+                        android:orientation="vertical">
 
-                    <Button
-                        android:id="@+id/reset_default"
-                        android:layout_width="wrap_content"
+                        <LinearLayout style="@style/SettingRow">
+
+                            <TextView
+                                style="@style/SettingLabel"
+                                android:text="@string/label_sample_rate" />
+
+                            <Spinner
+                                android:id="@+id/rate"
+                                style="@style/SettingSpinner" />
+                        </LinearLayout>
+
+                        <LinearLayout style="@style/SettingRow">
+
+                            <TextView
+                                style="@style/SettingLabel"
+                                android:text="@string/label_bits" />
+
+                            <Spinner
+                                android:id="@+id/bits"
+                                style="@style/SettingSpinner" />
+                        </LinearLayout>
+
+                        <LinearLayout style="@style/SettingRow">
+
+                            <TextView
+                                style="@style/SettingLabel"
+                                android:text="@string/label_bitrate" />
+
+                            <Spinner
+                                android:id="@+id/quality"
+                                style="@style/SettingSpinner" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginStart="8dp"
-                        android:text="@string/btn_default" />
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/apply"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:enabled="false"
+                            android:text="@string/btn_apply_now" />
+
+                        <Button
+                            android:id="@+id/cancel_changes"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:enabled="false"
+                            android:text="@string/btn_cancel" />
+                    </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
 
