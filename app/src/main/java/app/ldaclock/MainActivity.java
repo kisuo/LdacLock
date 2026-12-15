@@ -678,8 +678,12 @@ public class MainActivity extends Activity {
     private List<BluetoothDevice> connectedAudioDevices() {
         Map<String, BluetoothDevice> byAddress = new LinkedHashMap<>();
         if (a2dp != null) {
-            for (BluetoothDevice d : a2dp.getConnectedDevices()) {
-                byAddress.put(key(d), d);
+            try {
+                for (BluetoothDevice d : a2dp.getConnectedDevices()) {
+                    byAddress.put(key(d), d);
+                }
+            } catch (RuntimeException ignored) {
+                // Ignore if A2DP query fails.
             }
         }
         if (leAudio != null) {

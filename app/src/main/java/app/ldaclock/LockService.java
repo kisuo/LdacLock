@@ -188,12 +188,7 @@ public class LockService extends Service {
                     int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1);
                     String address = device.getAddress();
                     if (state == BluetoothProfile.STATE_CONNECTED) {
-                        cancelDiscovery(address);
-                        cancelRetries(address);
-                        releaseDetourAudioFocusFor(address);
-                        detourDeferredAddresses.remove(address);
-                        connectProbePending.remove(address);
-                        applies.remove(address);
+                        clearA2dpWork(address);
                         if (Devices.isRegistered(LockService.this, address)) {
                             leAudioWatched.add(address);
                             logOnce(address, device, getString(R.string.log_le_audio_skip));
@@ -210,8 +205,8 @@ public class LockService extends Service {
 
             for (String address : new ArrayList<>(applies.keySet())) {
                 if (device == null || address.equals(device.getAddress())) {
-                    if (Codec.isDetouring(address)) {
-                        // Do not keep pushing the detour return timer back on duplicate codec broadcasts.
+                    if (Codec.isDetouring(address) || address.equals(detourFocusAddress)) {
+                        // Do not keep pushing the detour / pause-wait timer back on duplicate codec broadcasts.
                         if (!pendingRetries.containsKey(address)) {
                             scheduleSingleRetry(address, DETOUR_RETURN_DELAY_MS);
                         }
@@ -285,12 +280,7 @@ public class LockService extends Service {
             try {
                 BluetoothDevice device = adapter.getRemoteDevice(address);
                 if (isLeAudioConnected(device)) {
-                    cancelDiscovery(address);
-                    cancelRetries(address);
-                    releaseDetourAudioFocusFor(address);
-                    detourDeferredAddresses.remove(address);
-                    connectProbePending.remove(address);
-                    applies.remove(address);
+                    clearA2dpWork(address);
                     leAudioWatched.add(address);
                     logOnce(address, device, getString(R.string.log_le_audio_skip));
                 }
@@ -359,7 +349,7 @@ public class LockService extends Service {
                 if (prefs.targetFor(address).isLdac() || (existing != null && existing.active)) {
                     cancelDiscovery(address);
                 }
-                Codec.rearm(address, true);
+                Codec.rearm(address);
             }
             applies.put(address, SystemClock.elapsedRealtime()
                     + (connected ? SETTLE_AFTER_CONNECT_MS : 0));
@@ -370,12 +360,7 @@ public class LockService extends Service {
             scheduleRetries(address);
             updateWatchTimer();
         } else if (ACTION_LE_AUDIO_CONNECTED.equals(action) && address != null) {
-            cancelDiscovery(address);
-            cancelRetries(address);
-            releaseDetourAudioFocusFor(address);
-            detourDeferredAddresses.remove(address);
-            connectProbePending.remove(address);
-            applies.remove(address);
+            clearA2dpWork(address);
             leAudioWatched.add(address);
             lastLogged.remove(address);
             if (adapter != null) {
@@ -395,24 +380,14 @@ public class LockService extends Service {
                 return START_NOT_STICKY;
             }
         } else if (ACTION_DISCONNECTED.equals(action) && address != null) {
-            cancelDiscovery(address);
-            cancelRetries(address);
-            releaseDetourAudioFocusFor(address);
-            detourDeferredAddresses.remove(address);
-            connectProbePending.remove(address);
-            applies.remove(address);
+            clearA2dpWork(address);
             lastLogged.remove(address);
         } else if (ACTION_LE_AUDIO_DISCONNECTED.equals(action) && address != null) {
             leAudioWatched.remove(address);
             lastLogged.remove(address);
             notifyUiUpdated();
         } else if (ACTION_UNREGISTERED.equals(action) && address != null) {
-            cancelDiscovery(address);
-            cancelRetries(address);
-            releaseDetourAudioFocusFor(address);
-            detourDeferredAddresses.remove(address);
-            connectProbePending.remove(address);
-            applies.remove(address);
+            clearA2dpWork(address);
             leAudioWatched.remove(address);
             lastLogged.remove(address);
             Codec.resetSession(address);
@@ -454,6 +429,15 @@ public class LockService extends Service {
         updateNotification();
         stopIfIdle();
         return START_NOT_STICKY;
+    }
+
+    private void clearA2dpWork(String address) {
+        cancelDiscovery(address);
+        cancelRetries(address);
+        releaseDetourAudioFocusFor(address);
+        detourDeferredAddresses.remove(address);
+        connectProbePending.remove(address);
+        applies.remove(address);
     }
 
     private void stopIfIdle() {
@@ -636,7 +620,7 @@ public class LockService extends Service {
             if (existing != null && existing.active) {
                 cancelDiscovery(address);
             }
-            Codec.rearm(address, true);
+            Codec.rearm(address);
             applies.put(address, SystemClock.elapsedRealtime());
             lastLogged.remove(address);
             attempt(address);
@@ -906,9 +890,9 @@ public class LockService extends Service {
         }
     }
 
-    private void requestDetourAudioFocus(String address) {
+    private boolean requestDetourAudioFocus(String address) {
         if (audioManager == null) {
-            return;
+            return false;
         }
         handler.removeCallbacks(releaseDetourFocusRunnable);
         if (detourFocusRequest == null) {
@@ -916,21 +900,25 @@ public class LockService extends Service {
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build();
-            detourFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            AudioFocusRequest req = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                     .setAudioAttributes(attrs)
                     .setAcceptsDelayedFocusGain(false)
                     .setOnAudioFocusChangeListener(focusChange -> { }, handler)
                     .build();
             try {
-                audioManager.requestAudioFocus(detourFocusRequest);
+                int res = audioManager.requestAudioFocus(req);
+                if (res != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    return false;
+                }
+                detourFocusRequest = req;
             } catch (RuntimeException ignored) {
-                detourFocusRequest = null;
-                return;
+                return false;
             }
         }
         detourFocusAddress = address;
         detourFocusRequestedAt = SystemClock.elapsedRealtime();
         handler.postDelayed(releaseDetourFocusRunnable, DETOUR_FOCUS_TIMEOUT_MS);
+        return true;
     }
 
     private void scheduleReleaseDetourAudioFocusFor(String address, long delayMs) {
@@ -976,11 +964,11 @@ public class LockService extends Service {
         try {
             device = adapter.getRemoteDevice(address);
             if (isLeAudioConnected(device)) {
-                cancelDiscovery(address);
-                releaseDetourAudioFocusFor(address);
-                detourDeferredAddresses.remove(address);
+                clearA2dpWork(address);
+                leAudioWatched.add(address);
                 logOnce(address, device, getString(R.string.log_le_audio_skip));
                 updateNotification();
+                stopIfIdle();
                 return;
             }
             if (a2dp.getConnectionState(device) != BluetoothProfile.STATE_CONNECTED) {
@@ -1031,7 +1019,13 @@ public class LockService extends Service {
                     }
                     detourDeferredAddresses.remove(address);
                 } else {
-                    requestDetourAudioFocus(address);
+                    if (!requestDetourAudioFocus(address)) {
+                        detourDeferredAddresses.add(address);
+                        logOnce(address, device, getString(R.string.log_detour_deferred_playing));
+                        scheduleSingleRetry(address, DETOUR_DEFERRED_POLL_MS);
+                        updateNotification();
+                        return;
+                    }
                     scheduleSingleRetry(address, DETOUR_PAUSE_INITIAL_MS);
                     return;
                 }
@@ -1135,9 +1129,11 @@ public class LockService extends Service {
             device = adapter.getRemoteDevice(address);
             if (isLeAudioConnected(device)) {
                 ds.active = false;
-                discoveries.remove(address);
+                clearA2dpWork(address);
+                leAudioWatched.add(address);
                 logOnce(address, device, getString(R.string.log_le_audio_skip));
                 updateNotification();
+                stopIfIdle();
                 return;
             }
             if (a2dp.getConnectionState(device) != BluetoothProfile.STATE_CONNECTED) {
@@ -1157,7 +1153,7 @@ public class LockService extends Service {
             prefs.log(getString(R.string.log_discovery_found,
                     devName, attemptNo, DISCOVERY_MAX_ATTEMPTS));
             notifyUiUpdated();
-            Codec.rearm(address, true);
+            Codec.rearm(address);
             lastLogged.remove(address);
             attempt(address);
             scheduleRetries(address);
@@ -1184,7 +1180,7 @@ public class LockService extends Service {
             updateNotification();
             // Proceed to apply any non-LDAC target codec discovered during probing.
             if (!prefs.targetFor(address).isLdac()) {
-                Codec.rearm(address, true);
+                Codec.rearm(address);
                 lastLogged.remove(address);
                 attempt(address);
                 scheduleRetries(address);

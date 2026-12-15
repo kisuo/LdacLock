@@ -138,15 +138,9 @@ final class Codec {
         SESSIONS.remove(address);
     }
 
-    /**
-     * Allow a fresh round of attempts. When {@code cancelDetour} is true (e.g. an explicit
-     * target change by the user), any in-flight detour or settle wait is cleared immediately.
-     */
-    static void rearm(String address, boolean cancelDetour) {
+    /** Allow a fresh round of attempts, clearing any in-flight detour or settle wait. */
+    static void rearm(String address) {
         Session s = session(address);
-        if (s.detouring && !cancelDetour) {
-            return;
-        }
         s.applies = 0;
         s.detourTriedMask = 0;
         s.detourCompleted = false;
@@ -356,6 +350,9 @@ final class Codec {
             BluetoothCodecStatus status, BluetoothCodecConfig current,
             Prefs.Target target, Session s, long now) throws ReflectiveOperationException {
         s.detouring = false;
+        s.detourTriedMask = 0;
+        s.detourCompleted = false;
+        s.detourAt = 0;
         if (current.getCodecType() == target.codecType) {
             s.returnUntil = 0;
             return new Result(Outcome.ALREADY, describe(context, current, 0));
