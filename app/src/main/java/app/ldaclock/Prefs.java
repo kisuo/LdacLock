@@ -9,7 +9,7 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-/** User settings (global defaults + per-device targets) plus an on-device log. */
+/** User settings (per-device targets) plus an on-device log. */
 final class Prefs {
     static final String TAG = "LdacLock";
     private static final int MAX_LOG_LINES = 80;
@@ -19,18 +19,12 @@ final class Prefs {
         final int sampleRate;
         final int bits;
         final int quality;
-        final boolean ldacDiscoveryFix;
 
         Target(int codecType, int sampleRate, int bits, int quality) {
-            this(codecType, sampleRate, bits, quality, false);
-        }
-
-        Target(int codecType, int sampleRate, int bits, int quality, boolean ldacDiscoveryFix) {
             this.codecType = codecType;
             this.sampleRate = sampleRate;
             this.bits = bits;
             this.quality = quality;
-            this.ldacDiscoveryFix = ldacDiscoveryFix;
         }
 
         boolean isLdac() {
@@ -38,15 +32,12 @@ final class Prefs {
         }
 
         String describe() {
-            String base;
             if (!isLdac()) {
-                base = Codec.codecName(codecType);
-            } else {
-                base = "LDAC · " + Codec.rateLabel(sampleRate)
-                        + " · " + Codec.bitsLabel(bits)
-                        + " · " + Codec.qualityLabel(quality);
+                return Codec.codecName(codecType);
             }
-            return ldacDiscoveryFix ? base + " · Discovery Fix" : base;
+            return "LDAC · " + Codec.rateLabel(sampleRate)
+                    + " · " + Codec.bitsLabel(bits)
+                    + " · " + Codec.qualityLabel(quality);
         }
     }
 
@@ -74,8 +65,7 @@ final class Prefs {
                 BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC,
                 BluetoothCodecConfig.SAMPLE_RATE_96000,
                 BluetoothCodecConfig.BITS_PER_SAMPLE_32,
-                Codec.Q_990,
-                false);
+                Codec.Q_990);
     }
 
     boolean hasDeviceTarget(String address) {
@@ -92,8 +82,7 @@ final class Prefs {
                 sp.getInt(p + "codec", def.codecType),
                 sp.getInt(p + "rate", def.sampleRate),
                 sp.getInt(p + "bits", def.bits),
-                sp.getInt(p + "quality", def.quality),
-                sp.getBoolean(p + "ldac_discovery_fix", false));
+                sp.getInt(p + "quality", def.quality));
     }
 
     void setDeviceTarget(String address, Target target) {
@@ -107,7 +96,6 @@ final class Prefs {
                 .putInt(p + "rate", target.sampleRate)
                 .putInt(p + "bits", target.bits)
                 .putInt(p + "quality", target.quality)
-                .putBoolean(p + "ldac_discovery_fix", target.ldacDiscoveryFix)
                 .apply();
     }
 

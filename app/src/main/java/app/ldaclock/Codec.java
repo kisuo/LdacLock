@@ -21,12 +21,14 @@ import java.util.Map;
  * reflection. The Bluetooth service allows them for a normal app only when the app
  * holds a Companion Device Manager association with that device.
  *
- * Two quirks seen on Samsung's Bluetooth stack shape the LDAC logic here:
+ * Quirks seen on Samsung's Bluetooth stack that shape the LDAC logic here:
  * - A sample-rate change requested while already on LDAC is accepted but not
  *   renegotiated. The rate only takes effect when the codec itself changes, so a
  *   rate change is done by switching to another codec briefly and coming back to LDAC.
+ * - Switching from a non-LDAC codec into LDAC often resets codecSpecific1 (bitrate) to
+ *   ABR, so the target bitrate is re-confirmed once the device settles on LDAC.
  * - The LDAC quality value is reported back as 0 whatever was set, so the last
- *   value set during this connection is remembered instead.
+ *   confirmed value set during this connection is remembered instead.
  */
 final class Codec {
     /** LDAC "playback quality" values carried in codecSpecific1. */
@@ -34,6 +36,12 @@ final class Codec {
     static final int Q_660 = 1001;
     static final int Q_330 = 1002;
     static final int Q_ABR = 1003;
+
+    /** Bitmask flags returned by {@link #supportedMask(BluetoothA2dp, BluetoothDevice)}. */
+    static final int CAP_LDAC = 1;
+    static final int CAP_APTX = 1 << 1;
+    static final int CAP_AAC = 1 << 2;
+    static final int CAP_SBC = 1 << 3;
 
     /** Stops a tug-of-war if the phone or headset keeps reverting the setting. */
     private static final int MAX_APPLIES = 8;
@@ -118,11 +126,6 @@ final class Codec {
         SESSIONS.remove(address);
     }
 
-    /** Call when the user asks to apply again: allow a fresh round of attempts. */
-    static void rearm(String address) {
-        rearm(address, false);
-    }
-
     /**
      * Allow a fresh round of attempts. When {@code cancelDetour} is true (e.g. an explicit
      * target change by the user), any in-flight detour or settle wait is cleared immediately.
@@ -170,27 +173,20 @@ final class Codec {
     }
 
     static boolean supports(BluetoothA2dp a2dp, BluetoothDevice device, int codecType) {
-        try {
-            BluetoothCodecStatus status = status(a2dp, device);
-            if (status == null) {
-                return true;
-            }
-            BluetoothCodecConfig current = status.getCodecConfig();
-            if (current != null && current.getCodecType() == codecType) {
-                return true;
-            }
-            return selectable(status, codecType) != null;
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            return true;
-        }
+        return hasCodec(a2dp, device, codecType, true);
     }
 
     /** Strictly checks whether the codec is currently reported as active or selectable. */
     static boolean isCodecAvailable(BluetoothA2dp a2dp, BluetoothDevice device, int codecType) {
+        return hasCodec(a2dp, device, codecType, false);
+    }
+
+    private static boolean hasCodec(BluetoothA2dp a2dp, BluetoothDevice device,
+            int codecType, boolean fallbackOnUnknown) {
         try {
             BluetoothCodecStatus status = status(a2dp, device);
             if (status == null) {
-                return false;
+                return fallbackOnUnknown;
             }
             BluetoothCodecConfig current = status.getCodecConfig();
             if (current != null && current.getCodecType() == codecType) {
@@ -198,7 +194,46 @@ final class Codec {
             }
             return selectable(status, codecType) != null;
         } catch (ReflectiveOperationException | RuntimeException e) {
-            return false;
+            return fallbackOnUnknown;
+        }
+    }
+
+    /** Bitmask of CAP_* codecs currently active or selectable, or 0 if unavailable. */
+    static int supportedMask(BluetoothA2dp a2dp, BluetoothDevice device) {
+        if (a2dp == null || device == null) {
+            return 0;
+        }
+        try {
+            BluetoothCodecStatus status = status(a2dp, device);
+            if (status == null) {
+                return 0;
+            }
+            int mask = 0;
+            BluetoothCodecConfig current = status.getCodecConfig();
+            if (current != null) {
+                mask |= capBit(current.getCodecType());
+            }
+            for (BluetoothCodecConfig c : status.getCodecsSelectableCapabilities()) {
+                mask |= capBit(c.getCodecType());
+            }
+            return mask;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return 0;
+        }
+    }
+
+    private static int capBit(int codecType) {
+        switch (codecType) {
+            case BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC:
+                return CAP_LDAC;
+            case BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX:
+                return CAP_APTX;
+            case BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC:
+                return CAP_AAC;
+            case BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC:
+                return CAP_SBC;
+            default:
+                return 0;
         }
     }
 

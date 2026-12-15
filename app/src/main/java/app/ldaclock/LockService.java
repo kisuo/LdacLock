@@ -37,42 +37,48 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Runs after a registered device connects (or while keepWatching is enabled) and pins the
  * device's configured A2DP codec parameters. When a device connects over LE Audio (LC3),
- * A2DP codec changes and LDAC Discovery Fix are skipped so they do not conflict with LC3.
+ * A2DP codec changes and automatic LDAC discovery are skipped so they do not conflict with LC3.
  */
 public class LockService extends Service {
     static final String ACTION_CONNECTED = "app.ldaclock.CONNECTED";
     static final String ACTION_DISCONNECTED = "app.ldaclock.DISCONNECTED";
     static final String ACTION_LE_AUDIO_CONNECTED = "app.ldaclock.LE_AUDIO_CONNECTED";
     static final String ACTION_LE_AUDIO_DISCONNECTED = "app.ldaclock.LE_AUDIO_DISCONNECTED";
+    static final String ACTION_UNREGISTERED = "app.ldaclock.UNREGISTERED";
     /** The user asked to apply now to a device that is already connected. */
     static final String ACTION_APPLY = "app.ldaclock.APPLY";
     /** Syncs persistent watch state / notification when keepWatching is toggled in UI. */
     static final String ACTION_SYNC_WATCH = "app.ldaclock.SYNC_WATCH";
     /** Notification quick-switch actions. */
     static final String ACTION_QUICK_AAC = "app.ldaclock.QUICK_AAC";
+    static final String ACTION_QUICK_APTX = "app.ldaclock.QUICK_APTX";
+    static final String ACTION_QUICK_SBC = "app.ldaclock.QUICK_SBC";
     static final String ACTION_QUICK_LDAC_ABR = "app.ldaclock.QUICK_LDAC_ABR";
     static final String ACTION_QUICK_LDAC_990 = "app.ldaclock.QUICK_LDAC_990";
     /** Internal broadcast sent when prefs/logs/codec state changes from the service. */
     static final String ACTION_STATE_UPDATED = "app.ldaclock.STATE_UPDATED";
 
     static final String EXTRA_ADDRESS = "address";
+    static final String EXTRA_IS_LE_AUDIO = "is_le_audio";
     static final String ACTION_CODEC_CONFIG_CHANGED =
             "android.bluetooth.a2dp.profile.action.CODEC_CONFIG_CHANGED";
 
     /** True while the service is alive, so the receiver does not start it only to stop it. */
     static volatile boolean running;
 
-    private static final String CHANNEL = "lock";
+    private static final String[] LEGACY_CHANNELS = {"lock", "lock_v2"};
+    private static final String CHANNEL = "codec_info";
     private static final int NOTIFICATION_ID = 1;
     private static final long[] ATTEMPT_DELAYS_MS = {1500, 4000, 8000, 15000, 30000};
     private static final long CODEC_CHANGE_DEBOUNCE_MS = 700;
     private static final long DETOUR_RETURN_DELAY_MS = 200;
     private static final long WAITING_RETRY_MS = 1000;
+    private static final long PLAYING_RETRY_MS = 3000;
     private static final long WATCH_MS = 45000;
     /** Right after connecting the phone is still negotiating; acting earlier wastes a change. */
     private static final long SETTLE_AFTER_CONNECT_MS = 1400;
 
-    private static final int DISCOVERY_MAX_ATTEMPTS = 5;
+    private static final int DISCOVERY_MAX_ATTEMPTS = 2;
     private static final long DISCOVERY_NOISE_MS = 500;
     private static final long DISCOVERY_WAIT_MS = 500;
 
@@ -90,6 +96,7 @@ public class LockService extends Service {
     private final Set<String> leAudioWatched = new HashSet<>();
     private final Map<String, String> lastLogged = new HashMap<>();
     private final Map<String, DiscoveryState> discoveries = new HashMap<>();
+    private final Map<String, Runnable> pendingRetries = new HashMap<>();
     private final Runnable stopRunnable = this::stopSelf;
 
     private Prefs prefs;
@@ -100,6 +107,7 @@ public class LockService extends Service {
     private BluetoothLeAudio leAudio;
     private boolean receiverRegistered;
     private String pendingQuickAction;
+    private String lastNotificationKey;
 
     private final BluetoothProfile.ServiceListener proxyListener = new BluetoothProfile.ServiceListener() {
         @Override
@@ -110,6 +118,7 @@ public class LockService extends Service {
                     String action = pendingQuickAction;
                     pendingQuickAction = null;
                     handleQuickAction(action);
+                    stopIfIdle();
                 } else {
                     for (String address : new ArrayList<>(applies.keySet())) {
                         attempt(address);
@@ -118,6 +127,7 @@ public class LockService extends Service {
             } else if (profile == BluetoothProfile.LE_AUDIO) {
                 leAudio = (BluetoothLeAudio) proxy;
                 syncLeAudioStates();
+                stopIfIdle();
             }
             updateNotification();
         }
@@ -136,6 +146,18 @@ public class LockService extends Service {
         @Override
         public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
+            if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+                int btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
+                if (btState == BluetoothAdapter.STATE_OFF || btState == BluetoothAdapter.STATE_TURNING_OFF) {
+                    cancelAllDiscoveries();
+                    applies.clear();
+                    leAudioWatched.clear();
+                    lastLogged.clear();
+                    stopSelf();
+                }
+                return;
+            }
+
             BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
 
             if (BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED.equals(action)) {
@@ -144,6 +166,7 @@ public class LockService extends Service {
                     String address = device.getAddress();
                     if (state == BluetoothProfile.STATE_CONNECTED) {
                         cancelDiscovery(address);
+                        cancelPendingRetry(address);
                         if (Devices.isRegistered(LockService.this, address)) {
                             leAudioWatched.add(address);
                             logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
@@ -157,17 +180,21 @@ public class LockService extends Service {
                 return;
             }
 
-            if (BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED.equals(action)
-                    && intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothA2dp.STATE_PLAYING) {
+            if (BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED.equals(action)) {
+                int playState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1);
                 if (device != null && applies.containsKey(device.getAddress())) {
-                    Codec.playbackStarted(device.getAddress());
+                    if (playState == BluetoothA2dp.STATE_PLAYING) {
+                        Codec.playbackStarted(device.getAddress());
+                    } else if (playState == BluetoothA2dp.STATE_NOT_PLAYING) {
+                        scheduleSingleRetry(device.getAddress(), 300);
+                    }
                 }
                 return;
             }
             for (String address : new ArrayList<>(applies.keySet())) {
                 if (device == null || address.equals(device.getAddress())) {
                     // Mid-detour the device is off LDAC, so finish the way back quickly.
-                    handler.postDelayed(() -> attempt(address), Codec.isDetouring(address)
+                    scheduleSingleRetry(address, Codec.isDetouring(address)
                             ? DETOUR_RETURN_DELAY_MS : CODEC_CHANGE_DEBOUNCE_MS);
                 }
             }
@@ -185,12 +212,18 @@ public class LockService extends Service {
         BluetoothManager manager = getSystemService(BluetoothManager.class);
         adapter = manager == null ? null : manager.getAdapter();
 
-        notificationManager.createNotificationChannel(new NotificationChannel(
-                CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW));
+        for (String legacy : LEGACY_CHANNELS) {
+            notificationManager.deleteNotificationChannel(legacy);
+        }
+        NotificationChannel channel = new NotificationChannel(
+                CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW);
+        channel.setShowBadge(false);
+        notificationManager.createNotificationChannel(channel);
 
         IntentFilter filter = new IntentFilter(ACTION_CODEC_CONFIG_CHANGED);
         filter.addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED);
         filter.addAction(BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED);
+        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         registerReceiver(a2dpReceiver, filter, Context.RECEIVER_EXPORTED);
         receiverRegistered = true;
 
@@ -217,6 +250,8 @@ public class LockService extends Service {
                 BluetoothDevice device = adapter.getRemoteDevice(address);
                 if (isLeAudioConnected(device)) {
                     cancelDiscovery(address);
+                    cancelPendingRetry(address);
+                    applies.remove(address);
                     leAudioWatched.add(address);
                     logOnce(address, device, "LE Audio (LC3) 연결 중 — A2DP 설정 건너뜀");
                 }
@@ -232,9 +267,11 @@ public class LockService extends Service {
         }
         if (leAudio != null) {
             try {
-                if (leAudio.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) {
-                    return true;
+                boolean connected = leAudio.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED;
+                if (!connected) {
+                    leAudioWatched.remove(device.getAddress());
                 }
+                return connected;
             } catch (RuntimeException ignored) {
                 // Fall back to tracked set.
             }
@@ -269,10 +306,15 @@ public class LockService extends Service {
 
         boolean connected = ACTION_CONNECTED.equals(action);
         if ((connected || ACTION_APPLY.equals(action)) && address != null) {
-            cancelDiscovery(address);
             if (connected) {
+                cancelDiscovery(address);
+                leAudioWatched.remove(address);
                 Codec.resetSession(address);
             } else {
+                // Only re-run discovery on manual Apply if target is LDAC (and not yet available).
+                if (prefs.targetFor(address).isLdac()) {
+                    cancelDiscovery(address);
+                }
                 Codec.rearm(address, true);
             }
             applies.put(address, SystemClock.elapsedRealtime()
@@ -285,6 +327,8 @@ public class LockService extends Service {
             updateWatchTimer();
         } else if (ACTION_LE_AUDIO_CONNECTED.equals(action) && address != null) {
             cancelDiscovery(address);
+            cancelPendingRetry(address);
+            applies.remove(address);
             leAudioWatched.add(address);
             lastLogged.remove(address);
             if (adapter != null) {
@@ -305,17 +349,25 @@ public class LockService extends Service {
             }
         } else if (ACTION_DISCONNECTED.equals(action) && address != null) {
             cancelDiscovery(address);
+            cancelPendingRetry(address);
             applies.remove(address);
             lastLogged.remove(address);
         } else if (ACTION_LE_AUDIO_DISCONNECTED.equals(action) && address != null) {
             leAudioWatched.remove(address);
             lastLogged.remove(address);
             notifyUiUpdated();
+        } else if (ACTION_UNREGISTERED.equals(action) && address != null) {
+            cancelDiscovery(address);
+            cancelPendingRetry(address);
+            applies.remove(address);
+            leAudioWatched.remove(address);
+            lastLogged.remove(address);
+            Codec.resetSession(address);
         } else if (ACTION_SYNC_WATCH.equals(action)) {
             if (prefs.keepWatching()) {
                 if (address != null) {
-                    boolean isLe = false;
-                    if (adapter != null) {
+                    boolean isLe = intent.getBooleanExtra(EXTRA_IS_LE_AUDIO, false);
+                    if (!isLe && adapter != null) {
                         try {
                             isLe = isLeAudioConnected(adapter.getRemoteDevice(address));
                         } catch (RuntimeException ignored) {
@@ -323,6 +375,7 @@ public class LockService extends Service {
                         }
                     }
                     if (isLe) {
+                        applies.remove(address);
                         leAudioWatched.add(address);
                     } else if (!applies.containsKey(address)) {
                         applies.put(address, SystemClock.elapsedRealtime());
@@ -337,30 +390,66 @@ public class LockService extends Service {
         } else if (isQuickAction(action)) {
             if (a2dp == null) {
                 pendingQuickAction = action;
-            } else {
-                handleQuickAction(action);
+                updateWatchTimer();
+                updateNotification();
+                return START_NOT_STICKY;
             }
+            handleQuickAction(action);
             updateWatchTimer();
-            updateNotification();
-            return START_NOT_STICKY;
         }
 
         updateNotification();
+        stopIfIdle();
+        return START_NOT_STICKY;
+    }
+
+    private void stopIfIdle() {
         if (applies.isEmpty() && (!prefs.keepWatching() || leAudioWatched.isEmpty())) {
             stopSelf();
         }
-        return START_NOT_STICKY;
     }
 
     private static boolean isQuickAction(String action) {
         return ACTION_QUICK_AAC.equals(action)
+                || ACTION_QUICK_APTX.equals(action)
+                || ACTION_QUICK_SBC.equals(action)
                 || ACTION_QUICK_LDAC_ABR.equals(action)
                 || ACTION_QUICK_LDAC_990.equals(action);
+    }
+
+    private static int codecForQuickAction(String action) {
+        if (ACTION_QUICK_AAC.equals(action)) {
+            return BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC;
+        }
+        if (ACTION_QUICK_APTX.equals(action)) {
+            return BluetoothCodecConfig.SOURCE_CODEC_TYPE_APTX;
+        }
+        if (ACTION_QUICK_SBC.equals(action)) {
+            return BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC;
+        }
+        return BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC;
     }
 
     private void scheduleRetries(String address) {
         for (long delay : ATTEMPT_DELAYS_MS) {
             handler.postDelayed(() -> attempt(address), delay);
+        }
+    }
+
+    private void scheduleSingleRetry(String address, long delayMs) {
+        cancelPendingRetry(address);
+        Runnable task = () -> {
+            pendingRetries.remove(address);
+            attempt(address);
+        };
+        pendingRetries.put(address, task);
+        handler.postDelayed(task, delayMs);
+    }
+
+    private void cancelPendingRetry(String address) {
+        Runnable prev = pendingRetries.remove(address);
+        if (prev != null) {
+            handler.removeCallbacks(prev);
         }
     }
 
@@ -414,26 +503,21 @@ public class LockService extends Service {
                 continue;
             }
             Prefs.Target oldTarget = prefs.targetFor(address);
-            int wantedCodec = ACTION_QUICK_AAC.equals(action)
-                    ? BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC
-                    : BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC;
+            int wantedCodec = codecForQuickAction(action);
 
-            boolean allowViaDiscovery = wantedCodec == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC
-                    && oldTarget.ldacDiscoveryFix;
-            if (!allowViaDiscovery && !Codec.supports(a2dp, device, wantedCodec)) {
+            if (!Codec.supports(a2dp, device, wantedCodec)) {
                 prefs.log(Devices.name(device) + ": " + Codec.codecName(wantedCodec) + " 미지원");
                 continue;
             }
 
             Prefs.Target newTarget;
-            if (ACTION_QUICK_AAC.equals(action)) {
-                // Keep the device's saved LDAC rate/bits and discovery-fix preference.
+            if (wantedCodec != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
+                // Keep the device's saved LDAC rate/bits so switching back restores them.
                 newTarget = new Prefs.Target(
-                        BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC,
+                        wantedCodec,
                         oldTarget.sampleRate,
                         oldTarget.bits,
-                        oldTarget.quality,
-                        oldTarget.ldacDiscoveryFix);
+                        oldTarget.quality);
             } else {
                 int quality = ACTION_QUICK_LDAC_ABR.equals(action) ? Codec.Q_ABR : Codec.Q_990;
                 int rate = oldTarget.sampleRate;
@@ -451,11 +535,9 @@ public class LockService extends Service {
                         BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC,
                         rate,
                         bits,
-                        quality,
-                        oldTarget.ldacDiscoveryFix);
+                        quality);
             }
 
-            cancelDiscovery(address);
             prefs.setDeviceTarget(address, newTarget);
             Codec.rearm(address, true);
             applies.put(address, SystemClock.elapsedRealtime());
@@ -486,9 +568,11 @@ public class LockService extends Service {
     }
 
     private void enterForeground() {
+        NotificationSpec spec = buildNotificationSpec();
         try {
-            startForeground(NOTIFICATION_ID, buildNotification(),
+            startForeground(NOTIFICATION_ID, buildNotification(spec),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            lastNotificationKey = spec.key;
         } catch (RuntimeException e) {
             // Without foreground status the work below still runs while the process lives.
             prefs.log("포그라운드 전환 실패: " + e);
@@ -499,14 +583,116 @@ public class LockService extends Service {
         if (!running || notificationManager == null) {
             return;
         }
+        NotificationSpec spec = buildNotificationSpec();
+        if (spec.key.equals(lastNotificationKey)) {
+            return;
+        }
         try {
-            notificationManager.notify(NOTIFICATION_ID, buildNotification());
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(spec));
+            lastNotificationKey = spec.key;
         } catch (RuntimeException e) {
             // Ignore notification update errors when POST_NOTIFICATIONS is revoked.
         }
     }
 
-    private Notification buildNotification() {
+    private static final class QuickButton {
+        final String label;
+        final String action;
+        final int requestCode;
+        final boolean opensBluetoothSettings;
+
+        QuickButton(String label, String action, int requestCode, boolean opensBluetoothSettings) {
+            this.label = label;
+            this.action = action;
+            this.requestCode = requestCode;
+            this.opensBluetoothSettings = opensBluetoothSettings;
+        }
+    }
+
+    private static final class NotificationSpec {
+        final String title;
+        final String text;
+        final List<QuickButton> buttons;
+        final String key;
+
+        NotificationSpec(String title, String text, List<QuickButton> buttons) {
+            this.title = title;
+            this.text = text;
+            this.buttons = buttons;
+            StringBuilder sb = new StringBuilder();
+            sb.append(title).append('\n').append(text == null ? "" : text);
+            for (QuickButton b : buttons) {
+                sb.append('|').append(b.action).append(':').append(b.label);
+            }
+            this.key = sb.toString();
+        }
+    }
+
+    private NotificationSpec buildNotificationSpec() {
+        NotificationStatus status = buildNotificationStatus();
+        String title = status != null ? status.deviceName : getString(R.string.notification_title);
+        String text = status != null ? status.codecInfo : null;
+        List<QuickButton> buttons = buildNotificationButtons(status);
+        return new NotificationSpec(title, text, buttons);
+    }
+
+    private List<QuickButton> buildNotificationButtons(NotificationStatus status) {
+        List<QuickButton> out = new ArrayList<>();
+        if (prefs == null || !prefs.keepWatching()) {
+            return out;
+        }
+        if (!hasAnyA2dpActive() && !leAudioWatched.isEmpty()) {
+            out.add(new QuickButton("블루투스 설정", Settings.ACTION_BLUETOOTH_SETTINGS, 4, true));
+            return out;
+        }
+
+        int mask = status != null ? Codec.supportedMask(a2dp, status.device) : 0;
+        if (mask == 0) {
+            // Capabilities not yet available: show default LDAC quick buttons until proxy settles.
+            out.add(new QuickButton("AAC", ACTION_QUICK_AAC, 1, false));
+            out.add(new QuickButton("LDAC ABR", ACTION_QUICK_LDAC_ABR, 2, false));
+            out.add(new QuickButton("LDAC 990K", ACTION_QUICK_LDAC_990, 3, false));
+            return out;
+        }
+
+        DiscoveryState ds = status.address != null ? discoveries.get(status.address) : null;
+        boolean probingLdac = ds != null && ds.active;
+        boolean hasLdac = (mask & Codec.CAP_LDAC) != 0 || probingLdac;
+        boolean hasAac = (mask & Codec.CAP_AAC) != 0;
+        boolean hasAptx = (mask & Codec.CAP_APTX) != 0;
+        boolean hasSbc = (mask & Codec.CAP_SBC) != 0;
+
+        if (hasLdac) {
+            if (hasAac) {
+                out.add(new QuickButton("AAC", ACTION_QUICK_AAC, 1, false));
+            } else if (hasAptx) {
+                out.add(new QuickButton("aptX", ACTION_QUICK_APTX, 5, false));
+            } else if (hasSbc) {
+                out.add(new QuickButton("SBC", ACTION_QUICK_SBC, 6, false));
+            }
+            out.add(new QuickButton("LDAC ABR", ACTION_QUICK_LDAC_ABR, 2, false));
+            out.add(new QuickButton("LDAC 990K", ACTION_QUICK_LDAC_990, 3, false));
+            return out;
+        }
+
+        // Non-LDAC device: offer only the codecs the device actually supports (if >= 2 to switch between).
+        List<QuickButton> candidates = new ArrayList<>();
+        if (hasAptx) {
+            candidates.add(new QuickButton("aptX", ACTION_QUICK_APTX, 5, false));
+        }
+        if (hasAac) {
+            candidates.add(new QuickButton("AAC", ACTION_QUICK_AAC, 1, false));
+        }
+        if (hasSbc) {
+            candidates.add(new QuickButton("SBC", ACTION_QUICK_SBC, 6, false));
+        }
+        if (candidates.size() >= 2) {
+            out.addAll(candidates);
+        }
+        return out;
+    }
+
+    private Notification buildNotification(NotificationSpec spec) {
         Intent launch = new Intent(this, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -516,33 +702,27 @@ public class LockService extends Service {
 
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle(getString(R.string.notification_title))
+                .setContentTitle(spec.title)
                 .setContentIntent(contentIntent)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
+                .setShowWhen(false)
                 .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
 
-        String summary = buildStatusSummary();
-        if (summary != null) {
-            builder.setContentText(summary);
+        if (spec.text != null) {
+            builder.setContentText(spec.text);
         }
 
-        if (prefs != null && prefs.keepWatching()) {
-            if (!hasAnyA2dpActive() && !leAudioWatched.isEmpty()) {
-                Intent btSettings = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                PendingIntent btIntent = PendingIntent.getActivity(
-                        this, 4, btSettings, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                builder.addAction(new Notification.Action.Builder(
-                        (Icon) null, "블루투스 설정", btIntent).build());
+        for (QuickButton b : spec.buttons) {
+            PendingIntent pi;
+            if (b.opensBluetoothSettings) {
+                Intent btSettings = new Intent(b.action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                pi = PendingIntent.getActivity(
+                        this, b.requestCode, btSettings, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             } else {
-                builder.addAction(new Notification.Action.Builder(
-                        (Icon) null, "AAC", quickPendingIntent(ACTION_QUICK_AAC, 1)).build());
-                builder.addAction(new Notification.Action.Builder(
-                        (Icon) null, "LDAC ABR", quickPendingIntent(ACTION_QUICK_LDAC_ABR, 2)).build());
-                builder.addAction(new Notification.Action.Builder(
-                        (Icon) null, "LDAC 990K", quickPendingIntent(ACTION_QUICK_LDAC_990, 3)).build());
+                pi = quickPendingIntent(b.action, b.requestCode);
             }
+            builder.addAction(new Notification.Action.Builder((Icon) null, b.label, pi).build());
         }
 
         return builder.build();
@@ -554,7 +734,21 @@ public class LockService extends Service {
                 this, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private String buildStatusSummary() {
+    private static final class NotificationStatus {
+        final BluetoothDevice device;
+        final String address;
+        final String deviceName;
+        final String codecInfo;
+
+        NotificationStatus(BluetoothDevice device, String address, String deviceName, String codecInfo) {
+            this.device = device;
+            this.address = address;
+            this.deviceName = deviceName;
+            this.codecInfo = codecInfo;
+        }
+    }
+
+    private NotificationStatus buildNotificationStatus() {
         if (adapter == null) {
             return null;
         }
@@ -563,12 +757,15 @@ public class LockService extends Service {
                 try {
                     BluetoothDevice device = adapter.getRemoteDevice(address);
                     if (isLeAudioConnected(device)) {
-                        return Devices.name(device) + " · LE Audio (LC3)";
+                        return new NotificationStatus(device, address, Devices.name(device), "LE Audio (LC3)");
                     }
                     if (a2dp.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) {
                         String current = Codec.describeCurrent(a2dp, device);
-                        return Devices.name(device) + " · "
-                                + (current != null ? current : prefs.targetFor(address).describe());
+                        return new NotificationStatus(
+                                device,
+                                address,
+                                Devices.name(device),
+                                current != null ? current : prefs.targetFor(address).describe());
                     }
                 } catch (RuntimeException e) {
                     // Fall through to next device.
@@ -578,17 +775,18 @@ public class LockService extends Service {
         for (String address : new ArrayList<>(leAudioWatched)) {
             try {
                 BluetoothDevice device = adapter.getRemoteDevice(address);
-                return Devices.name(device) + " · LE Audio (LC3)";
+                return new NotificationStatus(device, address, Devices.name(device), "LE Audio (LC3)");
             } catch (RuntimeException e) {
-                return "LE Audio (LC3)";
+                return new NotificationStatus(null, address, getString(R.string.notification_title), "LE Audio (LC3)");
             }
         }
         for (String address : new ArrayList<>(applies.keySet())) {
             try {
                 BluetoothDevice device = adapter.getRemoteDevice(address);
-                return Devices.name(device) + " · " + prefs.targetFor(address).describe();
+                return new NotificationStatus(device, address, Devices.name(device), prefs.targetFor(address).describe());
             } catch (RuntimeException e) {
-                return prefs.targetFor(address).describe();
+                return new NotificationStatus(
+                        null, address, getString(R.string.notification_title), prefs.targetFor(address).describe());
             }
         }
         return null;
@@ -620,26 +818,37 @@ public class LockService extends Service {
             return;
         }
 
-        Prefs.Target target = prefs.targetFor(address);
-        Codec.Result result = Codec.apply(a2dp, device, target, audioManager);
-        if (result.outcome == Codec.Outcome.UNSUPPORTED
-                && target.isLdac()
-                && target.ldacDiscoveryFix) {
+        // Whenever LDAC is absent from available codecs, run auto discovery (up to 2 attempts)
+        // so devices that reveal LDAC / AAC / SBC only after audio starts expose all codecs first.
+        if (!Codec.isDetouring(address)
+                && Codec.currentConfig(a2dp, device) != null
+                && !Codec.isCodecAvailable(a2dp, device, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC)) {
             if (ds == null) {
                 ds = new DiscoveryState();
                 discoveries.put(address, ds);
             }
             if (!ds.exhausted) {
                 startDiscoveryAttempt(address, device, ds);
+                return;
             }
+        }
+
+        Prefs.Target target = prefs.targetFor(address);
+        Codec.Result result = Codec.apply(a2dp, device, target, audioManager);
+        if (result.outcome == Codec.Outcome.UNSUPPORTED
+                && target.isLdac()
+                && ds != null
+                && ds.exhausted) {
+            updateNotification();
             return;
         }
 
-        if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.DETOUR
-                || result.outcome == Codec.Outcome.PLAYING
+        if (result.outcome == Codec.Outcome.PLAYING) {
+            scheduleSingleRetry(address, PLAYING_RETRY_MS);
+        } else if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.DETOUR
                 || (result.outcome == Codec.Outcome.APPLIED
                         && (Codec.isDetouring(address) || Codec.needsQualityConfirm(address)))) {
-            handler.postDelayed(() -> attempt(address), WAITING_RETRY_MS);
+            scheduleSingleRetry(address, WAITING_RETRY_MS);
             if (result.outcome == Codec.Outcome.WAITING) {
                 return;
             }
@@ -654,10 +863,27 @@ public class LockService extends Service {
         final int attemptNo = ds.attempts;
         final String devName = Devices.name(device);
 
-        prefs.log(devName + ": LDAC Discovery Fix (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
+        boolean playing = false;
+        try {
+            playing = (a2dp != null && a2dp.isA2dpPlaying(device))
+                    || (audioManager != null && audioManager.isMusicActive());
+        } catch (RuntimeException ignored) {
+            // Fall through to play probe noise.
+        }
+
+        updateWatchTimer();
+        if (playing) {
+            prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
+                    + ") - 재생 중이므로 노이즈 생략, " + DISCOVERY_WAIT_MS + "ms 후 재확인");
+            notifyUiUpdated();
+            handler.postDelayed(
+                    () -> onDiscoveryWaitDone(address, ds, attemptNo), DISCOVERY_WAIT_MS);
+            return;
+        }
+
+        prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
                 + ") - 저볼륨 화이트 노이즈 " + DISCOVERY_NOISE_MS + "ms 재생");
         notifyUiUpdated();
-        updateWatchTimer();
 
         new Thread(() -> {
             boolean played = NoiseProbe.playWhiteNoise(DISCOVERY_NOISE_MS, ds.cancelled);
@@ -667,7 +893,7 @@ public class LockService extends Service {
                     return;
                 }
                 if (!played) {
-                    prefs.log(devName + ": LDAC Discovery Fix (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
+                    prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
                             + ") - 화이트 노이즈 재생 실패");
                     notifyUiUpdated();
                 }
@@ -702,18 +928,12 @@ public class LockService extends Service {
             return;
         }
 
-        Prefs.Target target = prefs.targetFor(address);
-        if (!target.isLdac() || !target.ldacDiscoveryFix) {
-            ds.active = false;
-            return;
-        }
-
         String devName = Devices.name(device);
         if (Codec.isCodecAvailable(a2dp, device, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC)) {
             ds.active = false;
             discoveries.remove(address);
-            prefs.log(devName + ": LDAC Discovery Fix (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
-                    + ") - LDAC 지원 확인됨, 설정 적용 시도");
+            prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
+                    + ") - LDAC 지원 확인됨, 설정 적용");
             notifyUiUpdated();
             Codec.rearm(address, true);
             lastLogged.remove(address);
@@ -724,18 +944,30 @@ public class LockService extends Service {
 
         String current = Codec.describeCurrent(a2dp, device);
         String currentText = current == null ? "코덱 확인 불가" : current;
+        String supported = Codec.describeSupported(a2dp, device);
+        String supSuffix = supported != null ? ", 지원: " + supported : "";
         if (attemptNo < DISCOVERY_MAX_ATTEMPTS) {
-            prefs.log(devName + ": LDAC Discovery Fix (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
-                    + ") - " + DISCOVERY_WAIT_MS + "ms 대기 후에도 LDAC 미지원 (" + currentText + "), 재시도");
+            prefs.log(devName + ": LDAC 탐색 (" + attemptNo + "/" + DISCOVERY_MAX_ATTEMPTS
+                    + ") - " + DISCOVERY_WAIT_MS + "ms 대기 후에도 LDAC 미지원 ("
+                    + currentText + supSuffix + "), 재시도");
             notifyUiUpdated();
+            updateNotification();
             startDiscoveryAttempt(address, device, ds);
         } else {
             ds.active = false;
             ds.exhausted = true;
-            prefs.log(devName + ": LDAC Discovery Fix (" + DISCOVERY_MAX_ATTEMPTS + "/"
-                    + DISCOVERY_MAX_ATTEMPTS + ") - LDAC 미지원으로 포기 (" + currentText + ")");
+            prefs.log(devName + ": LDAC 탐색 (" + DISCOVERY_MAX_ATTEMPTS + "/"
+                    + DISCOVERY_MAX_ATTEMPTS + ") - LDAC 미지원으로 종료 ("
+                    + currentText + supSuffix + ")");
             notifyUiUpdated();
             updateNotification();
+            // Proceed to apply any non-LDAC target codec discovered during probing.
+            if (!prefs.targetFor(address).isLdac()) {
+                Codec.rearm(address, true);
+                lastLogged.remove(address);
+                attempt(address);
+                scheduleRetries(address);
+            }
         }
     }
 
@@ -747,6 +979,7 @@ public class LockService extends Service {
     public void onDestroy() {
         running = false;
         cancelAllDiscoveries();
+        pendingRetries.clear();
         handler.removeCallbacksAndMessages(null);
         if (receiverRegistered) {
             unregisterReceiver(a2dpReceiver);
