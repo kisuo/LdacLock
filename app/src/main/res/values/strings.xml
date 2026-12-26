@@ -18,6 +18,7 @@
 
     <string name="switch_auto_lock">Auto-apply codec when connected</string>
     <string name="switch_keep_watching">Keep watching while connected (notification + quick switch)</string>
+    <string name="switch_ldac_codec_detour">Use codec detour for LDAC changes (via SBC, etc.)</string>
 
     <string name="btn_apply_now">Apply now</string>
     <string name="btn_open_bt_settings">Open Bluetooth settings</string>
@@ -93,7 +94,7 @@
     <string name="log_quick_le_audio_skip">%1$s: Skipped A2DP switch while on LE Audio (LC3)</string>
     <string name="log_codec_unsupported_short">%1$s: %2$s not supported</string>
     <string name="log_codec_unsupported_current">%1$s not supported (current %2$s)</string>
-    <string name="log_detour_deferred_playing">Deferred sample rate change (active app did not pause; will apply once stopped)</string>
+    <string name="log_detour_deferred_playing">Deferred LDAC change (active app did not pause; will apply once stopped)</string>
 
     <string name="log_discovery_skip_playing">%1$s: LDAC probe (%2$d/%3$d) - skipped noise while playing, rechecking in %4$dms</string>
     <string name="log_discovery_play_noise">%1$s: LDAC probe (%2$d/%3$d) - playing low-volume white noise for %4$dms</string>
@@ -105,7 +106,8 @@
 
     <string name="outcome_applied">Applied → %1$s</string>
     <string name="outcome_already">Keeping target (%1$s)</string>
-    <string name="outcome_detour">Switching briefly to %1$s to change sample rate</string>
+    <string name="outcome_detour">Switching briefly to %1$s to apply LDAC settings</string>
+    <string name="outcome_nudge">Switching briefly to %1$s to apply LDAC bitrate</string>
     <string name="outcome_waiting">Waiting for change to take effect</string>
     <string name="outcome_rate_stuck">Device kept its sample rate (current %1$s)</string>
     <string name="outcome_not_ready">Codec status not ready yet</string>

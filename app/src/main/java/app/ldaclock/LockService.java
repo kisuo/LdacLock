@@ -75,6 +75,7 @@ public class LockService extends Service {
     private static final long[] ATTEMPT_DELAYS_MS = {1500, 4000, 8000, 15000, 30000};
     private static final long CODEC_CHANGE_DEBOUNCE_MS = 700;
     private static final long DETOUR_RETURN_DELAY_MS = 1250;
+    private static final long TRANSITION_CHECK_DELAY_MS = 600;
     private static final long WAITING_RETRY_MS = 1000;
     private static final long WATCH_MS = 45000;
     /** Right after connecting the phone is still negotiating; acting earlier wastes a change. */
@@ -205,10 +206,11 @@ public class LockService extends Service {
 
             for (String address : new ArrayList<>(applies.keySet())) {
                 if (device == null || address.equals(device.getAddress())) {
-                    if (Codec.isDetouring(address) || address.equals(detourFocusAddress)) {
-                        // Do not keep pushing the detour / pause-wait timer back on duplicate codec broadcasts.
+                    if (Codec.isTransitioning(address) || address.equals(detourFocusAddress)) {
+                        // Do not keep pushing the detour / nudge / pause-wait timer back on duplicate codec broadcasts.
                         if (!pendingRetries.containsKey(address)) {
-                            scheduleSingleRetry(address, DETOUR_RETURN_DELAY_MS);
+                            scheduleSingleRetry(address, Codec.isDetouring(address)
+                                    ? DETOUR_RETURN_DELAY_MS : TRANSITION_CHECK_DELAY_MS);
                         }
                     } else {
                         scheduleSingleRetry(address, CODEC_CHANGE_DEBOUNCE_MS);
@@ -598,7 +600,9 @@ public class LockService extends Service {
                 int rate = oldTarget.sampleRate;
                 int bits = oldTarget.bits;
                 BluetoothCodecConfig current = Codec.currentConfig(a2dp, device);
-                if (current != null && current.getCodecType() == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
+                if (!Codec.isNudging(address)
+                        && current != null
+                        && current.getCodecType() == BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
                     if (current.getSampleRate() != BluetoothCodecConfig.SAMPLE_RATE_NONE) {
                         rate = current.getSampleRate();
                     }
@@ -1004,12 +1008,13 @@ public class LockService extends Service {
             connectProbePending.remove(address);
         }
 
-        // Before an LDAC sample-rate detour while audio is actively playing, temporarily grab
+        // Before an LDAC codec detour while audio is actively playing, temporarily grab
         // exclusive transient audio focus so the media player pauses cleanly (preventing AudioHAL
         // StartStream retries from colliding with A2DP RECONFIG) and resumes once the switch settles.
         // If an app ignores focus loss (e.g. games or multi-sound), defer the detour safely instead
         // of risking an A2DP timeout disconnect, and auto-apply as soon as playback stops.
-        if (Codec.needsSampleRateDetour(a2dp, device, target)) {
+        boolean useCodecDetour = prefs.ldacCodecDetour();
+        if (Codec.needsCodecDetour(a2dp, device, target, useCodecDetour)) {
             boolean holdingHere = detourFocusRequest != null && address.equals(detourFocusAddress);
             if (!holdingHere && isAudioPlaying(device)) {
                 if (detourDeferredAddresses.contains(address)) {
@@ -1051,7 +1056,7 @@ public class LockService extends Service {
         }
 
         detourDeferredAddresses.remove(address);
-        Codec.Result result = Codec.apply(this, a2dp, device, target);
+        Codec.Result result = Codec.apply(this, a2dp, device, target, useCodecDetour);
         if (result.outcome == Codec.Outcome.UNSUPPORTED
                 && target.isLdac()
                 && ds != null
@@ -1061,12 +1066,14 @@ public class LockService extends Service {
             return;
         }
 
-        boolean inFlight = Codec.isDetouring(address) || Codec.needsQualityConfirm(address);
+        boolean inFlight = Codec.isTransitioning(address);
         if (!inFlight) {
             scheduleReleaseDetourAudioFocusFor(address, DETOUR_RESUME_DELAY_MS);
         }
 
-        if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.DETOUR
+        if (result.outcome == Codec.Outcome.WAITING
+                || result.outcome == Codec.Outcome.DETOUR
+                || result.outcome == Codec.Outcome.NUDGE
                 || (result.outcome == Codec.Outcome.APPLIED && inFlight)) {
             long delay = result.retryDelayMs > 0 ? result.retryDelayMs : WAITING_RETRY_MS;
             scheduleSingleRetry(address, delay);

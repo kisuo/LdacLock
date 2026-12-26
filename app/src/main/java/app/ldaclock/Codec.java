@@ -22,13 +22,17 @@ import java.util.Map;
  * holds a Companion Device Manager association with that device.
  *
  * Quirks seen on Samsung's Bluetooth stack that shape the LDAC logic here:
- * - A sample-rate change requested while already on LDAC is accepted but not
- *   renegotiated. The rate only takes effect when the codec itself changes, so a
- *   rate change is done by switching to another codec briefly and coming back to LDAC.
- * - Switching from a non-LDAC codec into LDAC often resets codecSpecific1 (bitrate) to
- *   ABR, so the target bitrate is re-confirmed once the device settles on LDAC.
- * - The LDAC quality value is reported back as 0 whatever was set, so the last
- *   confirmed value set during this connection is remembered instead.
+ * - Changing LDAC bitrate (codecSpecific1) alone while already on LDAC with identical rate
+ *   and bit depth is dropped by A2dpCodecConfig ("codec not changed.") without updating the
+ *   native LDAC encoder. In default (direct) mode, a bitrate-only change briefly nudges sample
+ *   rate (or bit depth if only one sample rate is supported) with the target bitrate and then
+ *   restores it once confirmed so the encoder updates cleanly without AVDTP CLOSE.
+ * - Changing sample rate or bit depth while already on LDAC works directly via AVDT_Reconfig
+ *   or input restart on modern stacks; if direct sample-rate reconfig is ignored by a legacy
+ *   stack/headset, or when the user enables codec detour mode, LDAC parameter changes detour
+ *   briefly through another codec (SBC -> aptX -> AAC) and return to LDAC.
+ * - On stacks that do not report codecSpecific1 back (reporting 0), the target bitrate is
+ *   re-confirmed once after settling on LDAC and remembered for this connection.
  */
 final class Codec {
     /** LDAC "playback quality" values carried in codecSpecific1. */
@@ -42,6 +46,10 @@ final class Codec {
     static final int CAP_APTX = 1 << 1;
     static final int CAP_AAC = 1 << 2;
     static final int CAP_SBC = 1 << 3;
+
+    /** Bitmask flags tracking which in-LDAC nudge dimensions have been tried for bitrate changes. */
+    private static final int NUDGE_KIND_BITS = 1;
+    private static final int NUDGE_KIND_RATE = 1 << 1;
 
     /** Stops a tug-of-war if the phone or headset keeps reverting the setting. */
     private static final int MAX_APPLIES = 8;
@@ -59,9 +67,19 @@ final class Codec {
     private static final long RETURN_SETTLE_MS = 3000;
     /** Brief settle delay after entering LDAC before sending the LDAC bitrate confirmation. */
     private static final long QUALITY_SETTLE_AFTER_SWITCH_MS = 450;
+    /** Dwell time on an alternate sample rate during a bitrate-only nudge before restoring original rate. */
+    private static final long NUDGE_RATE_DWELL_MS = 850;
+    /** Dwell time on an alternate bit depth during a bitrate-only nudge (fallback if only 1 sample rate). */
+    private static final long NUDGE_BIT_DWELL_MS = 550;
+    /** How long a nudge step may take to leave the original parameter before trying the next fallback. */
+    private static final long NUDGE_LEAVE_TIMEOUT_MS = 1200;
+    /** Settle window for a direct in-LDAC rate/bit change before verifying or falling back to codec detour. */
+    private static final long DIRECT_SETTLE_MS = 950;
+    /** Check-back delay after a direct in-LDAC bit/restore change. */
+    private static final long DIRECT_BIT_CHECK_DELAY_MS = 650;
 
     enum Outcome {
-        APPLIED, ALREADY, DETOUR, WAITING, RATE_STUCK, UNSUPPORTED, NOT_READY, NO_PERMISSION, GAVE_UP, ERROR
+        APPLIED, ALREADY, DETOUR, NUDGE, WAITING, RATE_STUCK, UNSUPPORTED, NOT_READY, NO_PERMISSION, GAVE_UP, ERROR
     }
 
     static final class Result {
@@ -88,6 +106,8 @@ final class Codec {
                     return context.getString(R.string.outcome_already, detail);
                 case DETOUR:
                     return context.getString(R.string.outcome_detour, detail);
+                case NUDGE:
+                    return context.getString(R.string.outcome_nudge, detail);
                 case WAITING:
                     return context.getString(R.string.outcome_waiting);
                 case RATE_STUCK:
@@ -117,6 +137,15 @@ final class Codec {
         boolean detouring;
         long detourAt;
         long returnUntil;
+        boolean directPending;
+        long directAt;
+        boolean directTried;
+        boolean nudging;
+        long nudgeAt;
+        boolean nudgeIsRate;
+        int nudgeStepBits;
+        int nudgeStepRate;
+        int nudgeTriedKinds;
     }
 
     private static final Map<String, Session> SESSIONS = new HashMap<>();
@@ -138,7 +167,7 @@ final class Codec {
         SESSIONS.remove(address);
     }
 
-    /** Allow a fresh round of attempts, clearing any in-flight detour or settle wait. */
+    /** Allow a fresh round of attempts, clearing any in-flight detour, nudge, or settle wait. */
     static void rearm(String address) {
         Session s = session(address);
         s.applies = 0;
@@ -148,6 +177,15 @@ final class Codec {
         s.detourAt = 0;
         s.returnUntil = 0;
         s.ldacLandedAt = 0;
+        s.directPending = false;
+        s.directAt = 0;
+        s.directTried = false;
+        s.nudging = false;
+        s.nudgeAt = 0;
+        s.nudgeIsRate = false;
+        s.nudgeStepBits = 0;
+        s.nudgeStepRate = 0;
+        s.nudgeTriedKinds = 0;
     }
 
     /** True until the requested switch back to LDAC is observed or times out. */
@@ -155,18 +193,37 @@ final class Codec {
         return session(address).detouring;
     }
 
-    /** True while waiting to re-confirm LDAC bitrate after switching from another codec. */
-    static boolean needsQualityConfirm(String address) {
-        return session(address).needsQualityApply;
+    /** True while mid-way through a brief bit-depth/sample-rate nudge to apply LDAC bitrate. */
+    static boolean isNudging(String address) {
+        return session(address).nudging;
     }
 
-    /** True if the next apply step will need a detour off LDAC to change the sample rate. */
-    static boolean needsSampleRateDetour(BluetoothA2dp a2dp, BluetoothDevice device, Prefs.Target target) {
+    /** True while any multi-step LDAC transition (codec detour, nudge, direct settle, quality confirm) is active. */
+    static boolean isTransitioning(String address) {
+        Session s = session(address);
+        if (s.detouring || s.nudging || s.needsQualityApply) {
+            return true;
+        }
+        if (s.directPending) {
+            if (SystemClock.elapsedRealtime() - s.directAt < DIRECT_SETTLE_MS) {
+                return true;
+            }
+            s.directPending = false;
+        }
+        return false;
+    }
+
+    /**
+     * True if the next apply step will need a codec detour (leaving LDAC to SBC/aptX/AAC and
+     * returning), so the caller can grab transient AudioFocus to pause playback cleanly first.
+     */
+    static boolean needsCodecDetour(BluetoothA2dp a2dp, BluetoothDevice device,
+            Prefs.Target target, boolean useCodecDetour) {
         if (a2dp == null || device == null || target == null || !target.isLdac()) {
             return false;
         }
         Session s = session(device.getAddress());
-        if (s.detouring || s.detourCompleted) {
+        if (s.detouring || s.detourCompleted || s.nudging) {
             return false;
         }
         try {
@@ -175,11 +232,35 @@ final class Codec {
             if (current == null || current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
                 return false;
             }
+            if (detourCodec(status, s.detourTriedMask) < 0) {
+                return false;
+            }
             BluetoothCodecConfig ldac = selectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC);
             int capRate = ldac == null ? 0 : ldac.getSampleRate();
+            int capBits = ldac == null ? 0 : ldac.getBitsPerSample();
             int wantedRate = pick(target.sampleRate, capRate, current.getSampleRate());
-            return current.getSampleRate() != wantedRate
-                    && detourCodec(status, s.detourTriedMask) >= 0;
+            int wantedBits = pick(target.bits, capBits, current.getBitsPerSample());
+            boolean rateDiffers = current.getSampleRate() != wantedRate;
+            boolean bitsDiffers = current.getBitsPerSample() != wantedBits;
+            boolean qualityDiffers = effectiveQuality(current, s) != target.quality;
+
+            if (useCodecDetour) {
+                return rateDiffers || bitsDiffers || qualityDiffers;
+            }
+
+            long now = SystemClock.elapsedRealtime();
+            if (s.directPending && now - s.directAt < DIRECT_SETTLE_MS) {
+                return false;
+            }
+            // Direct mode only falls back to codec detour when direct rate/bit reconfig failed,
+            // or when a bitrate-only change has no available sample-rate or bit-depth nudge option.
+            if ((rateDiffers || bitsDiffers) && s.directTried) {
+                return true;
+            }
+            if (!rateDiffers && !bitsDiffers && qualityDiffers) {
+                return nextNudgeStep(ldac, current, s.nudgeTriedKinds) == null;
+            }
+            return false;
         } catch (ReflectiveOperationException | RuntimeException e) {
             return false;
         }
@@ -319,7 +400,7 @@ final class Codec {
      * Switches codec when supported, and pins LDAC rate/bits/quality when target is LDAC.
      */
     static Result apply(Context context, BluetoothA2dp a2dp, BluetoothDevice device,
-            Prefs.Target target) {
+            Prefs.Target target, boolean useCodecDetour) {
         Session s = session(device.getAddress());
         long now = SystemClock.elapsedRealtime();
         try {
@@ -332,7 +413,7 @@ final class Codec {
             if (!target.isLdac()) {
                 return applyNonLdac(context, a2dp, device, status, current, target, s, now);
             }
-            return applyLdac(context, a2dp, device, status, current, target, s, now);
+            return applyLdac(context, a2dp, device, status, current, target, useCodecDetour, s, now);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             if (cause instanceof SecurityException) {
@@ -353,6 +434,8 @@ final class Codec {
         s.detourTriedMask = 0;
         s.detourCompleted = false;
         s.detourAt = 0;
+        s.nudging = false;
+        s.directPending = false;
         if (current.getCodecType() == target.codecType) {
             s.returnUntil = 0;
             return new Result(Outcome.ALREADY, describe(context, current, 0));
@@ -383,15 +466,118 @@ final class Codec {
         return new Result(Outcome.APPLIED, codecName(context, target.codecType));
     }
 
+    private static final class NudgeStep {
+        final int kind;
+        final int rate;
+        final int bits;
+
+        NudgeStep(int kind, int rate, int bits) {
+            this.kind = kind;
+            this.rate = rate;
+            this.bits = bits;
+        }
+    }
+
+    /**
+     * Picks an in-LDAC alternate sample rate (preferred: clean AVDT_Suspend + AVDT_Reconfig with
+     * minimal audio noise) or alternate bit depth (fallback if only one sample rate is supported)
+     * to briefly step onto so Samsung's A2dpCodecConfig forwards codecSpecific1 to native.
+     */
+    private static NudgeStep nextNudgeStep(BluetoothCodecConfig ldac,
+            BluetoothCodecConfig current, int triedKinds) {
+        if (ldac == null || current == null) {
+            return null;
+        }
+        int curRate = current.getSampleRate();
+        int curBits = current.getBitsPerSample();
+
+        if ((triedKinds & NUDGE_KIND_RATE) == 0) {
+            int altRate = alternateRate(ldac.getSampleRate(), curRate);
+            if (altRate != 0) {
+                return new NudgeStep(NUDGE_KIND_RATE, altRate, curBits);
+            }
+        }
+        if ((triedKinds & NUDGE_KIND_BITS) == 0) {
+            int altBits = alternateBits(ldac.getBitsPerSample(), curBits);
+            if (altBits != 0) {
+                return new NudgeStep(NUDGE_KIND_BITS, curRate, altBits);
+            }
+        }
+        return null;
+    }
+
+    private static int alternateBits(int supportedMask, int currentBits) {
+        int[] candidates;
+        if (currentBits == BluetoothCodecConfig.BITS_PER_SAMPLE_32) {
+            candidates = new int[] {
+                    BluetoothCodecConfig.BITS_PER_SAMPLE_24,
+                    BluetoothCodecConfig.BITS_PER_SAMPLE_16
+            };
+        } else if (currentBits == BluetoothCodecConfig.BITS_PER_SAMPLE_24) {
+            candidates = new int[] {
+                    BluetoothCodecConfig.BITS_PER_SAMPLE_32,
+                    BluetoothCodecConfig.BITS_PER_SAMPLE_16
+            };
+        } else {
+            candidates = new int[] {
+                    BluetoothCodecConfig.BITS_PER_SAMPLE_24,
+                    BluetoothCodecConfig.BITS_PER_SAMPLE_32
+            };
+        }
+        for (int bits : candidates) {
+            if (bits != currentBits && (supportedMask & bits) != 0) {
+                return bits;
+            }
+        }
+        return 0;
+    }
+
+    private static int alternateRate(int supportedMask, int currentRate) {
+        int[] candidates;
+        if (currentRate == BluetoothCodecConfig.SAMPLE_RATE_48000) {
+            candidates = new int[] {
+                    BluetoothCodecConfig.SAMPLE_RATE_96000,
+                    BluetoothCodecConfig.SAMPLE_RATE_44100,
+                    BluetoothCodecConfig.SAMPLE_RATE_88200
+            };
+        } else if (currentRate == BluetoothCodecConfig.SAMPLE_RATE_44100) {
+            candidates = new int[] {
+                    BluetoothCodecConfig.SAMPLE_RATE_88200,
+                    BluetoothCodecConfig.SAMPLE_RATE_48000,
+                    BluetoothCodecConfig.SAMPLE_RATE_96000
+            };
+        } else if (currentRate == BluetoothCodecConfig.SAMPLE_RATE_88200) {
+            candidates = new int[] {
+                    BluetoothCodecConfig.SAMPLE_RATE_44100,
+                    BluetoothCodecConfig.SAMPLE_RATE_48000,
+                    BluetoothCodecConfig.SAMPLE_RATE_96000
+            };
+        } else {
+            candidates = new int[] {
+                    BluetoothCodecConfig.SAMPLE_RATE_48000,
+                    BluetoothCodecConfig.SAMPLE_RATE_44100,
+                    BluetoothCodecConfig.SAMPLE_RATE_88200
+            };
+        }
+        for (int rate : candidates) {
+            if (rate != currentRate && (supportedMask & rate) != 0) {
+                return rate;
+            }
+        }
+        return 0;
+    }
+
     private static Result applyLdac(Context context, BluetoothA2dp a2dp, BluetoothDevice device,
             BluetoothCodecStatus status, BluetoothCodecConfig current,
-            Prefs.Target target, Session s, long now)
+            Prefs.Target target, boolean useCodecDetour, Session s, long now)
             throws ReflectiveOperationException {
         BluetoothCodecConfig ldac = selectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC);
         int quality = target.quality;
         boolean detourLive = s.detouring && now - s.detourAt < DETOUR_TIMEOUT_MS;
 
         if (current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
+            s.nudging = false;
+            s.directPending = false;
             if (now < s.returnUntil) {
                 // Switch to LDAC was already requested and has not landed yet.
                 return new Result(Outcome.WAITING, "");
@@ -418,8 +604,8 @@ final class Codec {
                 return new Result(Outcome.GAVE_UP, describe(context, current, 0));
             }
             // Switch directly to LDAC with the target rate, bits, and quality.
-            // Samsung's Bluetooth stack often resets LDAC bitrate (codecSpecific1) to ABR during
-            // a codec-type transition, so mark needsQualityApply to re-confirm bitrate once on LDAC.
+            // If the stack reports codecSpecific1 == 0 after landing (legacy behavior),
+            // needsQualityApply re-confirms bitrate once LDAC settles.
             BluetoothCodecConfig req = ldacConfig(
                     pick(target.sampleRate, ldac.getSampleRate(), BluetoothCodecConfig.SAMPLE_RATE_NONE),
                     pick(target.bits, ldac.getBitsPerSample(), BluetoothCodecConfig.BITS_PER_SAMPLE_NONE),
@@ -452,12 +638,82 @@ final class Codec {
         s.returnUntil = 0;
 
         int capRate = ldac == null ? 0 : ldac.getSampleRate();
+        int capBits = ldac == null ? 0 : ldac.getBitsPerSample();
         int rate = pick(target.sampleRate, capRate, current.getSampleRate());
-        int bits = pick(target.bits, ldac == null ? 0 : ldac.getBitsPerSample(), current.getBitsPerSample());
+        int bits = pick(target.bits, capBits, current.getBitsPerSample());
         int channel = pick(BluetoothCodecConfig.CHANNEL_MODE_STEREO,
                 ldac == null ? 0 : ldac.getChannelMode(), current.getChannelMode());
 
+        // When returning to LDAC on stacks that already report the requested codecSpecific1,
+        // skip the extra 450ms bitrate confirmation call. If it still reports 0 or a stale value,
+        // keep needsQualityApply true so one confirmation call syncs Samsung's Java cache too.
+        if (s.needsQualityApply && current.getCodecSpecific1() == quality) {
+            s.lastQuality = quality;
+            s.needsQualityApply = false;
+            s.ldacLandedAt = 0;
+        }
+
+        // Complete step 2 of an in-LDAC bitrate nudge: confirm the alternate sample rate (or
+        // bit depth) actually took effect and settled before restoring the target rate/bits.
+        if (s.nudging) {
+            boolean rateNudge = s.nudgeIsRate;
+            long minDwell = rateNudge ? NUDGE_RATE_DWELL_MS : NUDGE_BIT_DWELL_MS;
+            long nudgeElapsed = now - s.nudgeAt;
+            boolean arrivedAtNudge = rateNudge
+                    ? current.getSampleRate() == s.nudgeStepRate
+                    : current.getBitsPerSample() == s.nudgeStepBits;
+            if (!arrivedAtNudge) {
+                if (nudgeElapsed < NUDGE_LEAVE_TIMEOUT_MS) {
+                    return new Result(Outcome.WAITING, "",
+                            Math.min(300L, (NUDGE_LEAVE_TIMEOUT_MS - nudgeElapsed) + 50L));
+                }
+                // Alternate parameter was ignored; abandon this nudge kind and try the next fallback.
+                s.nudging = false;
+                s.nudgeAt = 0;
+                if (nextNudgeStep(ldac, current, s.nudgeTriedKinds) == null) {
+                    // Next fallback is a full codec detour: yield once so LockService can grab
+                    // transient AudioFocus before leaving LDAC.
+                    return new Result(Outcome.WAITING, "", 50L);
+                }
+            } else {
+                if (nudgeElapsed < minDwell) {
+                    return new Result(Outcome.WAITING, "", (minDwell - nudgeElapsed) + 50L);
+                }
+                if (s.applies >= MAX_APPLIES) {
+                    s.nudging = false;
+                    return new Result(Outcome.GAVE_UP, describe(context, current, s.lastQuality));
+                }
+                BluetoothCodecConfig restoreReq = ldacConfig(rate, bits, channel, quality);
+                setPreference(a2dp, device, restoreReq);
+                s.nudging = false;
+                s.nudgeAt = 0;
+                s.directPending = true;
+                s.directAt = now;
+                s.applies++;
+                s.lastQuality = quality;
+                s.needsQualityApply = false;
+                s.ldacLandedAt = 0;
+                return new Result(Outcome.APPLIED, describe(context, restoreReq, 0),
+                        rateNudge ? (DIRECT_SETTLE_MS + 50L) : DIRECT_BIT_CHECK_DELAY_MS);
+            }
+        }
+
         boolean rateDiffers = current.getSampleRate() != rate;
+        boolean bitsDiffers = current.getBitsPerSample() != bits;
+        boolean qualityDiffers = effectiveQuality(current, s) != quality;
+
+        if (s.directPending) {
+            if (!rateDiffers && !bitsDiffers && !qualityDiffers) {
+                s.directPending = false;
+            } else {
+                long directElapsed = now - s.directAt;
+                if (directElapsed < DIRECT_SETTLE_MS) {
+                    return new Result(Outcome.WAITING, "", (DIRECT_SETTLE_MS - directElapsed) + 50L);
+                }
+                s.directPending = false;
+            }
+        }
+
         boolean rateStuck = false;
         if (rateDiffers && s.detourCompleted) {
             // A full detour already returned to LDAC without changing rate; keep what the device insists on.
@@ -465,10 +721,8 @@ final class Codec {
             rate = current.getSampleRate();
             rateDiffers = false;
         }
-        boolean same = !rateDiffers
-                && !s.needsQualityApply
-                && current.getBitsPerSample() == bits
-                && effectiveQuality(current, s) == quality;
+        boolean anyParamDiffers = rateDiffers || bitsDiffers || qualityDiffers;
+        boolean same = !anyParamDiffers && !s.needsQualityApply;
         if (same) {
             return new Result(rateStuck ? Outcome.RATE_STUCK : Outcome.ALREADY,
                     describe(context, current, s.lastQuality));
@@ -477,25 +731,57 @@ final class Codec {
             return new Result(Outcome.GAVE_UP, describe(context, current, s.lastQuality));
         }
 
-        if (rateDiffers) {
-            int other = detourCodec(status, s.detourTriedMask);
-            if (other >= 0) {
-                // First half of the detour; the way back sets every value at once.
-                setPreference(a2dp, device, new BluetoothCodecConfig.Builder()
-                        .setCodecType(other)
-                        .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
-                        .build());
-                s.detourTriedMask |= capBit(other);
-                s.detouring = true;
-                s.detourAt = now;
-                s.returnUntil = 0;
-                s.applies++;
-                s.lastQuality = 0;
-                s.needsQualityApply = false;
-                s.ldacLandedAt = 0;
-                return new Result(Outcome.DETOUR, codecName(context, other), DETOUR_CHECK_DELAY_MS);
+        // Mode 1: Codec detour mode enabled — any LDAC change (rate, bits, or bitrate) detours
+        // through another codec (SBC -> aptX -> AAC) and returns with all target values at once.
+        if (useCodecDetour && anyParamDiffers && !s.detourCompleted) {
+            Result detour = startCodecDetour(context, a2dp, device, status, s, now);
+            if (detour != null) {
+                return detour;
             }
-            // No untried detour codec left: ask directly and accept what the stack does.
+        }
+
+        // Mode 2: Default direct mode — sample rate and bit depth apply directly in-place on LDAC
+        // (with automatic codec detour fallback if a legacy device ignores direct sample-rate reconfig).
+        // A bitrate-only change nudges bit depth (or sample rate) briefly so Samsung's A2dpCodecConfig
+        // forwards codecSpecific1 to the native LDAC encoder instead of dropping it as "codec not changed."
+        if (!useCodecDetour && anyParamDiffers) {
+            if ((rateDiffers || bitsDiffers) && s.directTried && !s.detourCompleted) {
+                Result detour = startCodecDetour(context, a2dp, device, status, s, now);
+                if (detour != null) {
+                    return detour;
+                }
+            }
+            if (!rateDiffers && !bitsDiffers && qualityDiffers) {
+                NudgeStep step = nextNudgeStep(ldac, current, s.nudgeTriedKinds);
+                if (step != null) {
+                    // Sync Samsung's Java-side LDAC CodecSpecific1 cache first (1ms no-op on native),
+                    // then nudge sample rate (or bit depth) so native updates the encoder AND Java
+                    // reports the new codecSpecific1 instead of overwriting it with the stale cached value.
+                    syncSamsungQualityCache(a2dp, device, current, quality);
+                    BluetoothCodecConfig nudgeReq = ldacConfig(step.rate, step.bits, channel, quality);
+                    setPreference(a2dp, device, nudgeReq);
+                    boolean rateNudge = step.kind == NUDGE_KIND_RATE;
+                    s.nudging = true;
+                    s.nudgeAt = now;
+                    s.nudgeIsRate = rateNudge;
+                    s.nudgeStepBits = step.bits;
+                    s.nudgeStepRate = step.rate;
+                    s.nudgeTriedKinds |= step.kind;
+                    s.applies++;
+                    s.lastQuality = quality;
+                    s.needsQualityApply = false;
+                    s.ldacLandedAt = 0;
+                    String stepLabel = rateNudge ? rateLabel(context, step.rate) : bitsLabel(context, step.bits);
+                    long delayMs = (rateNudge ? NUDGE_RATE_DWELL_MS : NUDGE_BIT_DWELL_MS) + 50L;
+                    return new Result(Outcome.NUDGE, stepLabel, delayMs);
+                }
+                if (!s.detourCompleted) {
+                    Result detour = startCodecDetour(context, a2dp, device, status, s, now);
+                    if (detour != null) {
+                        return detour;
+                    }
+                }
+            }
         }
 
         boolean confirmingQuality = s.needsQualityApply;
@@ -509,16 +795,73 @@ final class Codec {
             }
         }
 
+        if ((rateDiffers || bitsDiffers) && qualityDiffers) {
+            // Sync Samsung's Java-side LDAC CodecSpecific1 cache before the in-place rate/bits
+            // change so getCodecStatus() reports the new quality alongside the new rate/bits.
+            syncSamsungQualityCache(a2dp, device, current, quality);
+        }
         BluetoothCodecConfig req = ldacConfig(rate, bits, channel, quality);
         setPreference(a2dp, device, req);
-        s.detourCompleted |= rateDiffers;
+        if (useCodecDetour) {
+            s.detourCompleted |= anyParamDiffers;
+        } else {
+            s.directPending = rateDiffers || bitsDiffers;
+            s.directAt = now;
+            s.directTried |= (rateDiffers || bitsDiffers);
+        }
         s.applies++;
         s.lastQuality = quality;
         s.needsQualityApply = false;
         s.ldacLandedAt = 0;
         String desc = describe(context, req, 0);
+        long checkDelay = rateDiffers ? (DIRECT_SETTLE_MS + 50L)
+                : (bitsDiffers ? DIRECT_BIT_CHECK_DELAY_MS : 0L);
         return new Result(Outcome.APPLIED,
-                confirmingQuality ? context.getString(R.string.bitrate_confirmed, desc) : desc);
+                confirmingQuality ? context.getString(R.string.bitrate_confirmed, desc) : desc,
+                checkDelay);
+    }
+
+    private static Result startCodecDetour(Context context, BluetoothA2dp a2dp, BluetoothDevice device,
+            BluetoothCodecStatus status, Session s, long now) throws ReflectiveOperationException {
+        int other = detourCodec(status, s.detourTriedMask);
+        if (other < 0) {
+            return null;
+        }
+        // First half of the detour; the way back sets every target value at once.
+        setPreference(a2dp, device, new BluetoothCodecConfig.Builder()
+                .setCodecType(other)
+                .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
+                .build());
+        s.detourTriedMask |= capBit(other);
+        s.detouring = true;
+        s.detourAt = now;
+        s.returnUntil = 0;
+        s.nudging = false;
+        s.directPending = false;
+        s.applies++;
+        s.lastQuality = 0;
+        s.needsQualityApply = false;
+        s.ldacLandedAt = 0;
+        return new Result(Outcome.DETOUR, codecName(context, other), DETOUR_CHECK_DELAY_MS);
+    }
+
+    /**
+     * Samsung's A2dpCodecConfig only updates its Java-side LDAC codecSpecific1 cache when
+     * rate/bits match the current config (even though it returns "codec not changed." without
+     * calling native). Sending that same-rate/bits call right before a bit/rate change keeps
+     * getCodecStatus() in sync with the real native LDAC encoder.
+     */
+    private static void syncSamsungQualityCache(BluetoothA2dp a2dp, BluetoothDevice device,
+            BluetoothCodecConfig current, int quality) throws ReflectiveOperationException {
+        if (current == null || current.getCodecSpecific1() == quality) {
+            return;
+        }
+        BluetoothCodecConfig syncReq = ldacConfig(
+                current.getSampleRate(),
+                current.getBitsPerSample(),
+                current.getChannelMode(),
+                quality);
+        setPreference(a2dp, device, syncReq);
     }
 
     private static BluetoothCodecConfig ldacConfig(int rate, int bits, int channel, int quality) {

@@ -17,6 +17,7 @@
 
     <string name="switch_auto_lock">연결되면 설정한 코덱으로 자동 고정</string>
     <string name="switch_keep_watching">연결되어 있는 동안 계속 감시 (상단바 알림 + 빠른 전환)</string>
+    <string name="switch_ldac_codec_detour">LDAC 변경 시 코덱 우회 방식 사용 (SBC 등 경유)</string>
 
     <string name="btn_apply_now">지금 적용</string>
     <string name="btn_open_bt_settings">블루투스 설정 열기</string>
@@ -92,7 +93,7 @@
     <string name="log_quick_le_audio_skip">%1$s: LE Audio (LC3) 연결 중이라 A2DP 전환 건너뜀</string>
     <string name="log_codec_unsupported_short">%1$s: %2$s 미지원</string>
     <string name="log_codec_unsupported_current">%1$s 미지원 (현재 %2$s)</string>
-    <string name="log_detour_deferred_playing">재생을 멈출 수 없어 샘플링 변경 대기 중 (재생이 멈추면 자동 적용)</string>
+    <string name="log_detour_deferred_playing">재생을 멈출 수 없어 LDAC 변경 대기 중 (재생이 멈추면 자동 적용)</string>
 
     <string name="log_discovery_skip_playing">%1$s: LDAC 탐색 (%2$d/%3$d) - 재생 중이므로 노이즈 생략, %4$dms 후 재확인</string>
     <string name="log_discovery_play_noise">%1$s: LDAC 탐색 (%2$d/%3$d) - 저볼륨 화이트 노이즈 %4$dms 재생</string>
@@ -104,7 +105,8 @@
 
     <string name="outcome_applied">설정 적용 → %1$s</string>
     <string name="outcome_already">목표 설정 유지 중 (%1$s)</string>
-    <string name="outcome_detour">샘플링 변경을 위해 %1$s로 잠깐 전환</string>
+    <string name="outcome_detour">LDAC 설정 변경을 위해 %1$s로 잠깐 전환</string>
+    <string name="outcome_nudge">비트레이트 변경을 위해 %1$s로 잠깐 전환</string>
     <string name="outcome_waiting">변경 반영 대기 중</string>
     <string name="outcome_rate_stuck">샘플링은 기기가 바꿔 주지 않음 (현재 %1$s)</string>
     <string name="outcome_not_ready">코덱 정보가 아직 없음</string>

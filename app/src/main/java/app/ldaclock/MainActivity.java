@@ -213,6 +213,10 @@ public class MainActivity extends Activity {
             syncKeepWatching(on);
         });
 
+        Switch ldacCodecDetour = findViewById(R.id.ldac_codec_detour);
+        ldacCodecDetour.setChecked(prefs.ldacCodecDetour());
+        ldacCodecDetour.setOnCheckedChangeListener((view, on) -> prefs.setLdacCodecDetour(on));
+
         qualityLabels = new String[] {
                 getString(R.string.quality_990),
                 getString(R.string.quality_660),
@@ -483,8 +487,7 @@ public class MainActivity extends Activity {
         if (!target.isLdac()) {
             return true;
         }
-        return !Codec.isDetouring(address)
-                && !Codec.needsQualityConfirm(address)
+        return !Codec.isTransitioning(address)
                 && current.getSampleRate() == target.sampleRate
                 && current.getBitsPerSample() == target.bits
                 && Codec.currentQuality(address, current) == target.quality;
@@ -506,7 +509,7 @@ public class MainActivity extends Activity {
             }
         }
 
-        if (Codec.isDetouring(address) || Codec.needsQualityConfirm(address)) {
+        if (Codec.isTransitioning(address)) {
             int codec = pickDisplayCodec(availableCodecs, saved.codecType, device);
             return new Prefs.Target(codec, saved.sampleRate, saved.bits, saved.quality);
         }

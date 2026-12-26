@@ -123,6 +123,15 @@ final class Prefs {
         sp.edit().putBoolean("keep", value).apply();
     }
 
+    /** When enabled, any in-LDAC parameter change detours through another codec (e.g. SBC). */
+    boolean ldacCodecDetour() {
+        return sp.getBoolean("ldac_codec_detour", false);
+    }
+
+    void setLdacCodecDetour(boolean value) {
+        sp.edit().putBoolean("ldac_codec_detour", value).apply();
+    }
+
     synchronized void log(String message) {
         Log.i(TAG, message);
         String time = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date());

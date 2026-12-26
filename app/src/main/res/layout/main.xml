@@ -228,6 +228,14 @@
                 android:text="@string/switch_keep_watching"
                 android:textSize="15sp" />
 
+            <Switch
+                android:id="@+id/ldac_codec_detour"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/switch_ldac_codec_detour"
+                android:textSize="15sp" />
+
             <View style="@style/SectionDivider" />
 
             <LinearLayout
